@@ -71,7 +71,7 @@ impl InitializationMetadata {
 }
 
 impl ControlDb {
-    pub(crate) fn with_initialization_generation(&self, mut database: Database) -> Result<Database> {
+    pub fn with_initialization_generation(&self, mut database: Database) -> Result<Database> {
         if let Some(bytes) = self.db.open_tree(METADATA_TREE)?.get(database.id.to_be_bytes())? {
             let binding = InitializationMetadata::decode(&bytes, &database)?;
             let replica_exists = match binding.replica_id {

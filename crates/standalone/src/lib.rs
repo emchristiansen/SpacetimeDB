@@ -1,4 +1,4 @@
-mod control_db;
+pub mod control_db;
 pub mod subcommands;
 pub mod util;
 pub mod version;
