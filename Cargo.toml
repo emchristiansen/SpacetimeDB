@@ -1,6 +1,7 @@
 [workspace]
 exclude = ["crates/smoketests/modules"]
 members = [
+  "crates/observatory-offhost-adapter",
   "crates/auth",
   "crates/bench",
   "crates/bindings-sys",

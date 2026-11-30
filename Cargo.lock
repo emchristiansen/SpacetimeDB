@@ -4909,6 +4909,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "observatory-spacetimedb-offline-adapter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "spacetimedb-commitlog",
+ "spacetimedb-core",
+ "spacetimedb-datastore",
+ "spacetimedb-durability",
+ "spacetimedb-lib",
+ "spacetimedb-paths",
+ "spacetimedb-primitives",
+ "spacetimedb-sats",
+ "spacetimedb-schema",
+ "spacetimedb-snapshot",
+ "spacetimedb-standalone",
+ "spacetimedb-table",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
