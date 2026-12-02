@@ -100,6 +100,10 @@ where
         })
     }
 
+    /// Identify the subscription that supplied an initial or removed row snapshot.
+    /// Bindings that keep per-subscription row metadata can retain this before cache application.
+    fn set_snapshot_query_set(&mut self, _id: ws::common::QuerySetId) {}
+
     /// Parse `rows` into a `DbUpdate`, treating every row mentioned in `rows` as an insert.
     fn parse_initial_rows(rows: ws::v2::QueryRows) -> crate::Result<Self>;
 
