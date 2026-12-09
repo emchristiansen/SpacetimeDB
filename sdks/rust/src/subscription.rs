@@ -471,6 +471,11 @@ impl<M: SpacetimeModule> SubscriptionHandleImpl<M> {
         }
     }
 
+    /// The wire identifier allocated to this subscription.
+    pub fn query_set_id(&self) -> QuerySetId {
+        self.inner.lock().unwrap().query_set_id
+    }
+
     pub(crate) fn start(&self) -> Option<ws::v2::Subscribe> {
         let mut inner = self.inner.lock().unwrap();
         inner.start()
