@@ -122,6 +122,8 @@ Configure the connection to request confirmed reads.
 
 When enabled, the server will send query results only after they are confirmed to be durable, i.e. persisted to disk on one or more replicas depending on the replication settings of the database. When set to `false`, the server will send results as soon as transactions are committed in memory.
 
+Procedures called over this connection inherit the same setting. With confirmed reads enabled, each successful transaction block waits for durability before procedure code continues.
+
 If this method is not called, the server chooses the default.
 
 #### Callback `on_connect`
@@ -142,7 +144,7 @@ This interface may change in an upcoming release as we rework SpacetimeDB's auth
 impl DbConnectionBuilder {
     fn on_connect_error(
         self,
-        callback: impl FnOnce(&ErrorContext, spacetimedb_sdk::Error),
+        callback: impl FnMut(&ErrorContext, spacetimedb_sdk::Error, Option<spacetimedb_sdk::NextReconnect>),
     ) -> DbConnectionBuilder;
 }
 ```
@@ -155,12 +157,26 @@ Chain a call to `.on_connect_error(callback)` to your builder to register a call
 impl DbConnectionBuilder {
     fn on_disconnect(
         self,
-        callback: impl FnOnce(&ErrorContext, Option<spacetimedb_sdk::Error>),
+        callback: impl FnMut(&ErrorContext, Option<spacetimedb_sdk::Error>, Option<spacetimedb_sdk::NextReconnect>),
     ) -> DbConnectionBuilder;
 }
 ```
 
 Chain a call to `.on_disconnect(callback)` to your builder to register a callback to run when your established `DbConnection` disconnects from the remote database, either as a result of a call to [`disconnect`](#method-disconnect) or due to an error.
+
+#### Automatic reconnection
+
+Enable `with_automatic_reconnect()` on the builder to retain the connection, cache, subscriptions, and callbacks across transient outages. `with_automatic_reconnect_options(AutomaticReconnectOptions { min_delay, max_delay })` changes the default one-second minimum and 30-second maximum delays. Retries use exponential backoff with 50% jitter clamped to these bounds. The SDK enforces a 500 ms minimum and a maximum of at least one second and `min_delay`.
+
+Register `on_automatic_reconnect(|conn, identity, token| { ... })` for each successful reconnect. It accepts `FnMut`; `on_connect` remains a one-shot initial-connection callback. The third parameter of `on_disconnect` and `on_connect_error` is `Some(NextReconnect { attempt, delay })` when a retry is scheduled, and `None` when the connection has ended. Initial connection failures do not retry.
+
+A reconnect reuses the retained token. Use `with_token_provider(|| async { /* return spacetimedb_sdk::Result<String> */ })` to refresh expiring tokens. Refresh happens when remaining validity is at most 5% of token lifetime or 30 seconds, whichever is larger, when expiry cannot be read, or after the retained token is rejected. A provider failure retries. A freshly returned token that is rejected, a changed identity, and fatal protocol errors stop recovery.
+
+`is_reconnecting()` is true while waiting for or establishing a reconnect; `is_active()` is false. Keep advancing the connection during this interval. Cache reads remain available. Existing subscriptions replay in one batch and call `on_applied` again. Row callbacks report only net changes. Subscriptions created during an outage are queued; unsubscribed handles are excluded from replay.
+
+Reducer calls while reconnecting return `Error::Disconnected`; procedure callbacks receive a disconnected error. In-flight calls fail with an `InternalError` for which `is_unknown_result()` is true, because they may have executed before the connection dropped. The SDK never retries these calls. Synthetic reducer error events use `Timestamp::UNIX_EPOCH` because no server completion timestamp is known. Explicit `disconnect()` cancels all reconnect work.
+
+Regenerate client bindings when upgrading to expose `is_reconnecting()`. Update lifecycle error callbacks to accept their third parameter and make subscription `on_applied` callbacks repeatable. The server must support session replacement and batch subscriptions.
 
 #### Method `with_token`
 
@@ -361,7 +377,7 @@ Subscribe to queries by calling `ctx.subscription_builder()` and chaining config
 
 ```rust
 impl SubscriptionBuilder {
-    fn on_applied(self, callback: impl FnOnce(&SubscriptionEventContext)) -> Self;
+    fn on_applied(self, callback: impl FnMut(&SubscriptionEventContext)) -> Self;
 }
 ```
 
@@ -387,7 +403,7 @@ impl SubscriptionBuilder {
 
 Subscribe to a set of queries. `queries` should be a string or an array, vec or slice of strings.
 
-See [the SpacetimeDB SQL Reference](../../00300-resources/00200-reference/00400-sql-reference.md#subscriptions) for information on the queries SpacetimeDB supports as subscriptions.
+See [the SpacetimeDB SQL Reference](../../00300-resources/00400-sql-reference.md#subscriptions) for information on the queries SpacetimeDB supports as subscriptions.
 
 For typed query subscriptions, use [`add_query`](#method-add_query).
 
@@ -1118,7 +1134,7 @@ All [`DbContext`](#trait-dbcontext) implementors, including [`DbConnection`](#ty
 Each reducer defined by the module has three methods on the `.reducers`:
 
 - An invoke method, whose name is the reducer's name converted to snake case, like `set_name`. This requests that the module run the reducer.
-- A callback registation method, whose name is prefixed with `on_`, like `on_set_name`. This registers a callback to run whenever we are notified that the reducer ran, including successfully committed runs and runs we requested which failed. This method returns a callback id, which can be passed to the callback remove method.
+- A callback registration method, whose name is prefixed with `on_`, like `on_set_name`. This registers a callback to run whenever we are notified that the reducer ran, including successfully committed runs and runs we requested which failed. This method returns a callback id, which can be passed to the callback remove method.
 - A callback remove method, whose name is prefixed with `remove_on_`, like `remove_on_set_name`. This cancels a callback previously registered via the callback registration method.
 
 ## Identify a client
