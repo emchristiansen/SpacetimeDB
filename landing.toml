@@ -1,0 +1,43 @@
+# Use the workstation's Cargo and Rust, with native dependencies from its Nix registry.
+# The fork's default dev shell pins a Rust version its locked overlay cannot resolve.
+[environment]
+receives = ["HOME", "LANG", "LOGNAME", "PATH", "USER", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"]
+pin = [
+  "nix", "develop", "--impure", "--expr", """
+    let pkgs = (builtins.getFlake "nixpkgs").legacyPackages.${builtins.currentSystem};
+    in pkgs.mkShell {
+      packages = with pkgs; [ pkg-config cmake patchelf perl ];
+      buildInputs = with pkgs; [ openssl ];
+      CFLAGS = "-O";
+      SDK_RUNTIME_LIBS = pkgs.lib.makeLibraryPath [ pkgs.openssl pkgs.stdenv.cc.cc.lib ];
+    }
+    """,
+  "--command", "env", "-u", "OLDPWD", "-u", "PWD", "-0",
+]
+
+# The SDK integration harness starts these binaries on loopback with temporary data.
+# Give the CLI builder the candidate revision without exposing the slot's shared Git metadata.
+# The harness and schema inspector clear subprocess environments, so set the binaries' runtime paths.
+[[check]]
+name = "sdk-test-binaries"
+run = [
+  "nu", "-c", """
+    with-env { SPACETIMEDB_NIX_BUILD_GIT_COMMIT: $env.LANDING_CANDIDATE } {
+      ^env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE cargo build --locked -p spacetimedb-cli -p spacetimedb-standalone --features spacetimedb-standalone/allow_loopback_http_for_tests
+      ^patchelf --add-rpath $env.SDK_RUNTIME_LIBS target/debug/spacetimedb-cli
+      ^patchelf --add-rpath $env.SDK_RUNTIME_LIBS target/debug/spacetimedb-standalone
+    }
+    """,
+]
+
+# Test the native Rust fixture suite; upstream CI provisions the other language fixtures.
+# Run one fixture at a time like upstream CI, since each starts a server and a schema inspector.
+[test]
+run = [
+  "nu", "-c", """
+    with-env { SPACETIMEDB_NIX_BUILD_GIT_COMMIT: $env.LANDING_CANDIDATE, CARGO_BUILD_PROFILE: "debug", LD_LIBRARY_PATH: $env.SDK_RUNTIME_LIBS } {
+      ^env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE cargo test --locked -p spacetimedb-sdk --features allow_loopback_http_for_tests --test test -- rust:: --test-threads=1
+    }
+    """,
+]
+retried = false
