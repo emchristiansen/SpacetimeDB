@@ -10,9 +10,59 @@
 //! You can inspect its `event` field
 //! to determine what change in your connection's state caused the callback to run.
 
+use bytes::Bytes;
+use spacetimedb_client_api_messages::websocket::{common::QuerySetId, v2};
+use spacetimedb_data_structures::map::HashMap;
 use spacetimedb_lib::Timestamp;
+use std::sync::Arc;
 
 use crate::error::InternalError;
+
+/// Sources of the new rows in one automatic reconnect snapshot.
+#[derive(Debug, Default)]
+pub struct Replay {
+    tables: HashMap<String, HashMap<Bytes, Vec<QuerySetId>>>,
+}
+
+impl Replay {
+    /// All replayed sets containing this exact BSATN row, in response order.
+    /// Overlapping sets share a cache entry and may produce only one callback.
+    /// Retain the original bytes when decoding can skip unknown trailing columns.
+    /// Use the new row for updates.
+    /// Old rows and deletes have no replay source.
+    pub fn query_sets(&self, table: &str, row: &[u8]) -> &[QuerySetId] {
+        self.tables
+            .get(table)
+            .and_then(|rows| rows.get(row))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn snapshot(&mut self, query_set_id: QuerySetId, rows: v2::QueryRows) -> v2::QuerySetUpdate {
+        let tables = rows
+            .tables
+            .into_vec()
+            .into_iter()
+            .map(|table| {
+                let sources = self.tables.entry(table.table.to_string()).or_default();
+                for row in &table.rows {
+                    let ids = sources.entry(row).or_default();
+                    // Multiple queries in one set can match the same row.
+                    if ids.last() != Some(&query_set_id) {
+                        ids.push(query_set_id);
+                    }
+                }
+                v2::TableUpdate {
+                    table_name: table.table,
+                    rows: Box::new([v2::TableUpdateRows::PersistentTable(v2::PersistentTableRows {
+                        inserts: table.rows,
+                        deletes: Default::default(),
+                    })]),
+                }
+            })
+            .collect();
+        v2::QuerySetUpdate { query_set_id, tables }
+    }
+}
 
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -29,6 +79,11 @@ pub enum Event<R> {
     /// This event is passed to subscription-applied callbacks,
     /// and to row insert callbacks resulting from the new subscription.
     SubscribeApplied,
+
+    /// One atomic cache reconciliation after automatic reconnect.
+    /// All deletes in this event are synthetic removals of old cache entries.
+    /// Inserts and the new side of updates come from the successful replay sets.
+    SubscriptionReplay(Arc<Replay>),
 
     /// Event when one of our subscriptions is removed.
     ///
