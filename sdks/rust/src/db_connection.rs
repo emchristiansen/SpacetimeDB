@@ -1869,10 +1869,13 @@ async fn parse_loop<M: SpacetimeModule>(
                             .with_cause(e)
                             .into(),
                     ),
-                    Ok(initial_update) => ParsedMessage::SubscribeApplied {
-                        query_set_id,
-                        initial_update,
-                    },
+                    Ok(mut initial_update) => {
+                        initial_update.set_snapshot_query_set(query_set_id);
+                        ParsedMessage::SubscribeApplied {
+                            query_set_id,
+                            initial_update,
+                        }
+                    }
                 }
             }
             ws::v2::ServerMessage::UnsubscribeApplied(ws::v2::UnsubscribeApplied {
@@ -1892,10 +1895,13 @@ async fn parse_loop<M: SpacetimeModule>(
                             .with_cause(e)
                             .into(),
                     ),
-                    Ok(initial_update) => ParsedMessage::UnsubscribeApplied {
-                        query_set_id,
-                        initial_update,
-                    },
+                    Ok(mut initial_update) => {
+                        initial_update.set_snapshot_query_set(query_set_id);
+                        ParsedMessage::UnsubscribeApplied {
+                            query_set_id,
+                            initial_update,
+                        }
+                    }
                 }
             }
             ws::v2::ServerMessage::SubscriptionError(e) => ParsedMessage::SubscriptionError {
