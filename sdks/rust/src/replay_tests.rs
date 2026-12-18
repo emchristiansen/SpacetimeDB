@@ -65,6 +65,7 @@ mod native {
             send.clone(),
             Arc::new(recv.into()),
             None,
+            crate::Files::new(&"http://localhost".parse().unwrap(), "test", None).unwrap(),
             None,
             DbConnection::builder()
                 .with_uri("http://localhost")
