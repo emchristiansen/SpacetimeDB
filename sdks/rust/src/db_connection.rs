@@ -404,21 +404,18 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                 false,
             );
         }
-        let mut tables = self.cache.lock().unwrap().build_synthetic_deletes();
+        // Keep one atomic diff, but never fold snapshot inserts into the old-cache deletes.
+        // The replay event identifies synthetic deletes independently of the numeric ID.
+        let mut query_sets = vec![ws::v2::QuerySetUpdate {
+            query_set_id: QuerySetId { id: 0 },
+            tables: self.cache.lock().unwrap().build_synthetic_deletes().into(),
+        }];
+        let mut replay = crate::event::Replay::default();
         let mut outcomes = Vec::new();
         for result in batch.results {
             let error = match result.outcome {
                 ws::v2::SubscribeSetOutcome::Applied(rows) => {
-                    tables.extend(rows.tables.into_vec().into_iter().map(|table| {
-                        ws::v2::TableUpdate {
-                            table_name: table.table,
-                            rows: vec![ws::v2::TableUpdateRows::PersistentTable(ws::v2::PersistentTableRows {
-                                inserts: table.rows,
-                                deletes: Default::default(),
-                            })]
-                            .into(),
-                        }
-                    }));
+                    query_sets.push(replay.snapshot(result.query_set_id, rows));
                     None
                 }
                 ws::v2::SubscribeSetOutcome::Error(error) => Some(error.to_string()),
@@ -426,11 +423,7 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
             outcomes.push((result.query_set_id, error));
         }
         let update = M::DbUpdate::parse_update(ws::v2::TransactionUpdate {
-            query_sets: vec![ws::v2::QuerySetUpdate {
-                query_set_id: QuerySetId { id: 0 },
-                tables: tables.into(),
-            }]
-            .into(),
+            query_sets: query_sets.into(),
         });
         let update = match update {
             Ok(update) => update,
@@ -447,7 +440,7 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                     inner.subscriptions.subscription_applied(&self.make_event_ctx(()), id);
                 }
             }
-            Event::SubscribeApplied
+            Event::SubscriptionReplay(Arc::new(replay))
         });
         Ok(())
     }
@@ -1893,10 +1886,13 @@ async fn parse_loop<M: SpacetimeModule>(
                             .with_cause(e)
                             .into(),
                     ),
-                    Ok(initial_update) => ParsedMessage::SubscribeApplied {
-                        query_set_id,
-                        initial_update,
-                    },
+                    Ok(mut initial_update) => {
+                        initial_update.set_snapshot_query_set(query_set_id);
+                        ParsedMessage::SubscribeApplied {
+                            query_set_id,
+                            initial_update,
+                        }
+                    }
                 }
             }
             ws::v2::ServerMessage::UnsubscribeApplied(ws::v2::UnsubscribeApplied {
@@ -1916,10 +1912,13 @@ async fn parse_loop<M: SpacetimeModule>(
                             .with_cause(e)
                             .into(),
                     ),
-                    Ok(initial_update) => ParsedMessage::UnsubscribeApplied {
-                        query_set_id,
-                        initial_update,
-                    },
+                    Ok(mut initial_update) => {
+                        initial_update.set_snapshot_query_set(query_set_id);
+                        ParsedMessage::UnsubscribeApplied {
+                            query_set_id,
+                            initial_update,
+                        }
+                    }
                 }
             }
             ws::v2::ServerMessage::SubscriptionError(e) => ParsedMessage::SubscriptionError {
@@ -2125,3 +2124,7 @@ pub(crate) enum ReconnectFailure {
     Provider(crate::Error),
     Transport(crate::websocket::WsError),
 }
+
+#[cfg(test)]
+#[path = "replay_tests.rs"]
+mod replay_tests;

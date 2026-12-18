@@ -80,3 +80,10 @@ pub mod unstable {
     pub use crate::db_connection::set_connection_id;
     pub use crate::metrics::{ClientMetrics, CLIENT_METRICS};
 }
+
+#[cfg(all(test, not(feature = "browser")))]
+extern crate self as spacetimedb_sdk;
+
+#[cfg(all(test, not(feature = "browser")))]
+#[path = "../tests/case-conversion-client/src/module_bindings/mod.rs"]
+mod module_bindings;
