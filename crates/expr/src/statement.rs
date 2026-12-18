@@ -15,7 +15,7 @@ use spacetimedb_sql_parser::{
 use thiserror::Error;
 
 use crate::{
-    check::Relvars,
+    check::{expect_select_all_view_calls, Relvars},
     errors::{DmlOnView, InvalidLiteral},
     expr::{FieldProject, ProjectList, RelExpr, Relvar},
     type_limit,
@@ -25,7 +25,7 @@ use super::{
     check::{SchemaView, TypeChecker, TypingResult},
     errors::{InsertFieldsError, InsertValuesError, TypingError, UnexpectedType, Unresolved},
     expr::Expr,
-    parse, type_expr, type_proj, type_select, StatementCtx, StatementSource,
+    parse, parse_num, type_expr, type_proj, type_select, StatementCtx, StatementSource,
 };
 
 pub enum Statement {
@@ -148,8 +148,11 @@ pub fn type_insert(insert: SqlInsert, tx: &impl SchemaView) -> TypingResult<Tabl
                 (SqlLiteral::Str(_), _) => {
                     return Err(UnexpectedType::new(&AlgebraicType::String, ty).into());
                 }
-                (SqlLiteral::Hex(v), ty) | (SqlLiteral::Num(v), ty) => {
+                (SqlLiteral::Hex(v), ty) => {
                     values.push(parse(&v, ty).map_err(|_| InvalidLiteral::new(v.into_string(), ty))?);
+                }
+                (SqlLiteral::Num(v), ty) => {
+                    values.push(parse_num(&v, ty).map_err(|_| InvalidLiteral::new(v.into_string(), ty))?);
                 }
             }
         }
@@ -230,10 +233,16 @@ pub fn type_update(update: SqlUpdate, tx: &impl SchemaView) -> TypingResult<Tabl
             (SqlLiteral::Str(_), _) => {
                 return Err(UnexpectedType::new(&AlgebraicType::String, ty).into());
             }
-            (SqlLiteral::Hex(v), ty) | (SqlLiteral::Num(v), ty) => {
+            (SqlLiteral::Hex(v), ty) => {
                 values.push((
                     *col_id,
                     parse(&v, ty).map_err(|_| InvalidLiteral::new(v.into_string(), ty))?,
+                ));
+            }
+            (SqlLiteral::Num(v), ty) => {
+                values.push((
+                    *col_id,
+                    parse_num(&v, ty).map_err(|_| InvalidLiteral::new(v.into_string(), ty))?,
                 ));
             }
         }
@@ -376,6 +385,7 @@ pub fn type_and_rewrite_show(show: SqlShow, tx: &impl SchemaView) -> TypingResul
         schema: table_schema.clone(),
         alias: table_name.clone().into(),
         delta: None,
+        view_args: None,
     });
 
     let filter = Expr::BinOp(
@@ -402,7 +412,7 @@ impl TypeChecker for SqlChecker {
     type Set = SqlSelect;
 
     fn type_ast(ast: Self::Ast, tx: &impl SchemaView) -> TypingResult<ProjectList> {
-        Self::type_set(ast, &mut Relvars::default(), tx)
+        expect_select_all_view_calls(Self::type_set(ast, &mut Relvars::default(), tx)?)
     }
 
     fn type_set(ast: Self::Set, vars: &mut Relvars, tx: &impl SchemaView) -> TypingResult<ProjectList> {
@@ -474,9 +484,10 @@ mod tests {
     use super::Statement;
     use crate::ast::LogOp;
     use crate::check::{
-        test_utils::{build_module_def, SchemaViewer},
+        test_utils::{build_module_def, build_module_def_with_views, SchemaViewer},
         Relvars, SchemaView, TypingResult,
     };
+    use crate::errors::{InvalidViewArgs, TypingError};
     use crate::type_expr;
     use spacetimedb::TableId;
     use spacetimedb_lib::db::raw_def::v9::RawModuleDefV9Builder;
@@ -567,6 +578,50 @@ mod tests {
         assert_eq!(build_query(2_501, ','), Err("Recursion limit exceeded".to_string()));
 
         assert!(build_query(2_500, ',').is_ok());
+    }
+
+    /// A view called with args can only be queried as `SELECT * FROM v(...)`,
+    /// while a view without params can be queried like a table.
+    #[test]
+    fn view_calls() {
+        let row = || ProductType::from([("x", AlgebraicType::U32)]);
+        let tx = SchemaViewer(build_module_def_with_views(
+            vec![("t", ProductType::from([("u32", AlgebraicType::U32)]))],
+            vec![
+                ("v", ProductType::from([("id", AlgebraicType::U32)]), row()),
+                ("p", ProductType::unit(), row()),
+            ],
+        ));
+
+        for sql in [
+            "select * from v(42)",
+            "select x.* from v(42) as x",
+            "select * from p where x = 1",
+            "select x from p",
+            "select * from p limit 5",
+            "select count(*) as n from p",
+            "select t.* from t join p on t.u32 = p.x",
+        ] {
+            let result = parse_and_type_sql(sql, &tx);
+            assert!(result.is_ok(), "{sql}: {:?}", result.err());
+        }
+
+        for sql in [
+            "select * from v(42) where x = 1",
+            "select x from v(42)",
+            "select count(*) as n from v(42)",
+            "select * from v(42) limit 1",
+        ] {
+            let result = parse_and_type_sql(sql, &tx);
+            assert!(
+                matches!(
+                    result,
+                    Err(TypingError::ViewArgs(InvalidViewArgs::UnsupportedQuery { .. }))
+                ),
+                "{sql}: {:?}",
+                result.err()
+            );
+        }
     }
 
     #[test]

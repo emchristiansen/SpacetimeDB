@@ -10,40 +10,54 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
 /// <summary>Compile-time declarations and read-only accessors, never live values.</summary>
-[Generator]
-public sealed class EnvironmentGenerator : IIncrementalGenerator
+internal static class Environment
 {
-    private static readonly DiagnosticDescriptor InvalidDeclaration =
-        new(
-            "STDBENV001",
-            "Invalid environment declaration",
-            "{0}",
-            "SpacetimeDB",
-            DiagnosticSeverity.Error,
-            isEnabledByDefault: true
-        );
-
-    public void Initialize(IncrementalGeneratorInitializationContext context)
+    internal static void Register(
+        IncrementalGeneratorInitializationContext context,
+        IncrementalValueProvider<ImmutableArray<INamedTypeSymbol>> declarations,
+        IncrementalValueProvider<bool> testProjectProvider
+    )
     {
-        var declarations = context
+        var assembly = context.CompilationProvider.Select(
+            (compilation, _) =>
+                (
+                    SharedContexts: Module.UsesSharedContexts(compilation),
+                    Namespace: Module.AssemblyNamespace(compilation.Assembly)
+                )
+        );
+        context.RegisterSourceOutput(
+            declarations.Combine(assembly).Combine(testProjectProvider),
+            (ctx, input) =>
+            {
+                var ((types, (sharedContexts, assemblyNamespace)), isTestProject) = input;
+                if (!isTestProject)
+                {
+                    Generate(ctx, types, sharedContexts, assemblyNamespace);
+                }
+            }
+        );
+    }
+
+    internal static IncrementalValueProvider<ImmutableArray<INamedTypeSymbol>> Declarations(
+        IncrementalGeneratorInitializationContext context
+    ) =>
+        context
             .SyntaxProvider.ForAttributeWithMetadataName(
                 "SpacetimeDB.EnvAttribute",
                 (_, _) => true,
                 (ctx, _) => (INamedTypeSymbol)ctx.TargetSymbol
             )
             .Collect();
-        context.RegisterSourceOutput(declarations, Generate);
-    }
 
-    private static void Generate(
-        SourceProductionContext context,
-        ImmutableArray<INamedTypeSymbol> types
+    internal static string RegistrationCode(ImmutableArray<INamedTypeSymbol> types) =>
+        string.Join("\n", Parse(types, true, (_, _) => { }).Registrations);
+
+    private static (List<string> Properties, List<string> Registrations) Parse(
+        ImmutableArray<INamedTypeSymbol> types,
+        bool sharedContexts,
+        Action<ISymbol, string> Report
     )
     {
-        void Report(ISymbol symbol, string message) =>
-            context.ReportDiagnostic(
-                Diagnostic.Create(InvalidDeclaration, symbol.Locations.FirstOrDefault(), message)
-            );
         if (types.Length > 1)
         {
             foreach (var type in types)
@@ -54,7 +68,9 @@ public sealed class EnvironmentGenerator : IIncrementalGenerator
             .Where(field => !field.IsImplicitlyDeclared)
             .ToArray();
         if (fields.Length > 256 && types.Length != 0)
+        {
             Report(types[0], "An environment schema may declare at most 256 variables.");
+        }
 
         var keys = new HashSet<string>(StringComparer.Ordinal);
         var properties = new List<string>();
@@ -119,7 +135,7 @@ public sealed class EnvironmentGenerator : IIncrementalGenerator
                         : $"new global::SpacetimeDB.Internal.RawEnvVarTypeV10.Union(new global::System.Collections.Generic.List<string> {{ {string.Join(", ", strings.Select(Literal))} }})";
             }
             registrations.Add(
-                $"global::SpacetimeDB.Internal.Module.RegisterEnvironment(new({Literal(name)}, {constraint}, {(optional ? "true" : "false")}));"
+                $"{(sharedContexts ? "builder" : "global::SpacetimeDB.Internal.Module")}.RegisterEnvironment(new({Literal(name)}, {constraint}, {(optional ? "true" : "false")}));"
             );
             // Preserve the checked generic method, including a key literally
             // named Get, and inherited object members. Keywords are escaped
@@ -135,12 +151,54 @@ public sealed class EnvironmentGenerator : IIncrementalGenerator
                     or "GetType"
                     or "MemberwiseClone"
             )
+            {
                 continue;
-            var read = $"Get({Literal(name)})";
+            }
+
+            var read = $"{(sharedContexts ? "env." : "")}Get({Literal(name)})";
             if (!optional)
+            {
                 read +=
                     " ?? throw new global::System.InvalidOperationException(\"Required environment value is absent\")";
+            }
+
             properties.Add($"public string{(optional ? "?" : "")} @{name} => {read};");
+        }
+        return (properties, registrations);
+    }
+
+    private static void Generate(
+        SourceProductionContext context,
+        ImmutableArray<INamedTypeSymbol> types,
+        bool sharedContexts,
+        string assemblyNamespace
+    )
+    {
+        var (properties, registrations) = Parse(
+            types,
+            sharedContexts,
+            (symbol, message) =>
+                context.ReportDiagnostic(
+                    ErrorDescriptor.InvalidEnvironmentDeclaration.ToDiag((symbol, message))
+                )
+        );
+        if (sharedContexts)
+        {
+            context.AddSource(
+                "Environment.g.cs",
+                $$"""
+                // <auto-generated />
+                #nullable enable
+                namespace {{assemblyNamespace}} {
+                    public static class EnvironmentExtensions {
+                        extension(global::SpacetimeDB.DatabaseEnvironment env) {
+                            {{string.Join("\n", properties)}}
+                        }
+                    }
+                }
+                """
+            );
+            return;
         }
         context.AddSource(
             "Environment.g.cs",

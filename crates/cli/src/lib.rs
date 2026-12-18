@@ -31,6 +31,7 @@ pub fn get_subcommands() -> Vec<Command> {
         dev::cli(),
         sql::cli(),
         mcp::cli(),
+        migrate::cli(),
         dns::cli(),
         generate::cli(),
         list::cli(),
@@ -43,6 +44,7 @@ pub fn get_subcommands() -> Vec<Command> {
         start::cli(),
         lock::cli(),
         unlock::cli(),
+        auth::cli(),
         subcommands::version::cli(),
     ]
 }
@@ -64,6 +66,7 @@ pub async fn exec_subcommand(
         "logs" => logs::exec(config, args).await,
         "sql" => sql::exec(config, args).await,
         "mcp" => mcp::exec(config, args).await,
+        "migrate" => migrate::exec(config, args).await,
         "rename" => dns::exec(config, args).await,
         "generate" => generate::exec(config, args).await,
         "list" => list::exec(config, args).await,
@@ -76,6 +79,7 @@ pub async fn exec_subcommand(
         "logout" => logout::exec(config, args).await,
         "lock" => lock::exec(config, args).await,
         "unlock" => unlock::exec(config, args).await,
+        "auth" => auth::exec(config, args).await,
         "version" => return subcommands::version::exec(paths, root_dir, args).await,
         unknown => Err(anyhow::anyhow!("Invalid subcommand: {unknown}")),
     }

@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod build;
 pub mod call;
 pub mod db_arg_resolution;
@@ -14,6 +15,7 @@ pub mod login;
 pub mod logout;
 pub mod logs;
 pub mod mcp;
+pub mod migrate;
 pub mod publish;
 pub mod repl;
 pub mod server;

@@ -85,6 +85,9 @@ namespace SpacetimeDB
 
         public bool Event { get; init; } = false;
 
+        /// <summary>The furthest storage tier the table's pages and blobs may reside in.</summary>
+        public TableCachePolicy CachePolicy { get; init; } = TableCachePolicy.RequiredInMemory;
+
         /// <summary>
         /// If set, the name of the reducer that will be invoked when the scheduled time is reached.
         /// </summary>
@@ -96,6 +99,32 @@ namespace SpacetimeDB
         /// <para>Defaults to <c>ScheduledAt</c>.</para>
         /// </summary>
         public string ScheduledAt { get; init; } = "ScheduledAt";
+
+        /// <summary>
+        /// Makes this an outbox table: each row is a call to this reducer in another database.
+        /// Set it to a reducer from the receiver bindings.
+        /// </summary>
+        public System.Type? Outbox { get; init; }
+    }
+
+    /// <summary>
+    /// Declares an outbox table for a reducer from the receiver bindings. Put it on an empty
+    /// <c>partial struct</c>: it gets a <c>MsgId</c> message ID column, a <c>Target</c> column,
+    /// and a column for each of the reducer's parameters, named in Pascal case.
+    /// </summary>
+    /// <param name="reducer">A reducer from the receiver bindings, such as <c>typeof(Gw.Reducers.AdmitPlayer)</c>.</param>
+    [AttributeUsage(AttributeTargets.Struct, Inherited = false)]
+    public sealed class OutboxAttribute(System.Type reducer) : Attribute
+    {
+        public System.Type Reducer => reducer;
+
+        /// <inheritdoc cref="TableAttribute.Accessor"/>
+        public string? Accessor { get; init; }
+
+        public string? Name { get; init; }
+
+        /// <inheritdoc cref="TableAttribute.Public"/>
+        public bool Public { get; init; } = false;
     }
 
     /// <summary>
@@ -199,6 +228,27 @@ namespace SpacetimeDB
         internal override Internal.ColumnAttrs Mask => Internal.ColumnAttrs.Default;
     }
 
+    /// <summary>
+    /// Marks the column of an outbox table that holds the identity of the database to call.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Field, AllowMultiple = true)]
+    public sealed class TargetAttribute : Attribute
+    {
+        public string? Table { get; init; }
+    }
+
+    /// <summary>
+    /// Maps a column of an outbox table to a parameter of the remote reducer.
+    /// </summary>
+    /// <param name="name">The remote reducer's parameter name in snake_case, such as <c>player_name</c>.</param>
+    [AttributeUsage(AttributeTargets.Field, AllowMultiple = true)]
+    public sealed class ParamAttribute(string name) : Attribute
+    {
+        public string Name => name;
+
+        public string? Table { get; init; }
+    }
+
     public enum ReducerKind
     {
         /// <summary>
@@ -218,6 +268,19 @@ namespace SpacetimeDB
         public string? Name { get; init; }
     }
 
+    /// <summary>
+    /// Runs this reducer with the result of each call sent from an outbox table.
+    /// </summary>
+    /// <param name="row">The outbox table's row type.</param>
+    [AttributeUsage(AttributeTargets.Method, Inherited = false)]
+    public sealed class OnResultAttribute(System.Type row) : Attribute
+    {
+        public System.Type Row => row;
+
+        /// <summary>The outbox table's accessor, needed when the row type has more than one outbox table.</summary>
+        public string? Table { get; init; }
+    }
+
     [AttributeUsage(AttributeTargets.Method, Inherited = false)]
     public sealed class ProcedureAttribute() : Attribute
     {
@@ -229,4 +292,37 @@ namespace SpacetimeDB
 
     [AttributeUsage(AttributeTargets.Method, Inherited = false)]
     public sealed class HttpRouterAttribute() : Attribute { }
+
+#if NET10_0_OR_GREATER
+    [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = false)]
+    public sealed class ModuleDescriptorAttribute(Type descriptorType) : Attribute
+    {
+        public Type DescriptorType { get; } = descriptorType;
+    }
+
+    /// <summary>
+    /// Places the module contributions of the marker type's assembly in a namespace.
+    /// The consuming module chooses the placement; the marker may be any accessible type.
+    /// Requires .NET 10 and C# 14.
+    /// </summary>
+    /// <remarks>
+    /// An assembly may be mounted only once. Dependencies cannot declare mounts.
+    /// Named namespaces cannot contain lifecycle reducers, RLS filters, or nonempty
+    /// environment declarations. Dependencies without a mount register automatically in public.
+    /// </remarks>
+    [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
+    public sealed class NamespaceAttribute(System.Type marker) : Attribute
+    {
+        public System.Type Marker { get; } = marker;
+
+        /// <summary>The C# member name used for the mounted module.</summary>
+        public string Accessor { get; set; } = "";
+
+        /// <summary>
+        /// The database namespace. When omitted, the host applies the parent module's
+        /// case conversion policy to Accessor.
+        /// </summary>
+        public string? Name { get; set; }
+    }
+#endif
 }

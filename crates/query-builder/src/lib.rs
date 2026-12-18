@@ -270,6 +270,22 @@ mod tests {
     }
 
     #[test]
+    fn test_view_call() {
+        let uuid = spacetimedb_lib::Uuid::from_u128(1);
+        let call = ViewCall::<User>::new(
+            "users_by",
+            [
+                (-5i32).to_sql_literal(),
+                "O'Neil".to_sql_literal(),
+                uuid.to_sql_literal(),
+            ],
+        );
+
+        let expected = r#"SELECT * FROM "users_by"(-5, 'O''Neil', '00000000-0000-0000-0000-000000000001')"#;
+        assert_eq!(call.build().sql, expected);
+    }
+
+    #[test]
     fn test_literals() {
         use spacetimedb_lib::{ConnectionId, Identity};
 
@@ -340,6 +356,34 @@ mod tests {
         assert_eq!(
             q.sql,
             r#"SELECT * FROM "player" WHERE ("player"."identity" <> 0x0000000000000000000000000000000000000000000000000000000000000001)"#
+        );
+
+        struct Doc;
+        struct DocCols {
+            file: Col<Doc, spacetimedb_lib::FileRef>,
+            file_id: Col<Doc, spacetimedb_lib::FileId>,
+        }
+        impl HasCols for Doc {
+            type Cols = DocCols;
+            fn cols(table_name: &'static str) -> Self::Cols {
+                DocCols {
+                    file: Col::new(table_name, "file"),
+                    file_id: Col::new(table_name, "file_id"),
+                }
+            }
+        }
+        let file = spacetimedb_lib::FileRef::new(spacetimedb_lib::FileId(1), 2);
+        let q = Table::<Doc>::new("doc").r#where(|c| c.file.eq(file)).build();
+        assert_eq!(
+            q.sql,
+            r#"SELECT * FROM "doc" WHERE ("doc"."file" = 0x0000000000000000000000000000000200000000000000000000000000000001)"#
+        );
+        let q = Table::<Doc>::new("doc")
+            .r#where(|c| c.file_id.eq(file.id_unchecked()))
+            .build();
+        assert_eq!(
+            q.sql,
+            r#"SELECT * FROM "doc" WHERE ("doc"."file_id" = 0x00000000000000000000000000000001)"#
         );
 
         let ts = spacetimedb_lib::Timestamp::UNIX_EPOCH + TimeDuration::from_micros(1000);
