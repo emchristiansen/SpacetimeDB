@@ -60,16 +60,22 @@ static GLOBAL: Jemalloc = Jemalloc;
 pub static _rjem_malloc_conf: &[u8] = b"prof:true,prof_active:false,lg_prof_sample:19\0";
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn enable_background_purging() -> anyhow::Result<()> {
+fn enable_background_purging() {
     // After Wasm compilation, idle worker arenas may never see the allocations that drive page decay.
     // Enable purging dynamically to avoid spawning workers during jemalloc initialization.
-    tikv_jemalloc_ctl::background_thread::write(true)
-        .map_err(|err| anyhow::anyhow!("failed to enable jemalloc background purging: {err}"))
+    if let Err(err) = tikv_jemalloc_ctl::background_thread::write(true) {
+        // Tracing starts later, and neither this optimization nor an unavailable stderr should prevent startup.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: could not enable jemalloc background_thread: {err}"
+        );
+    }
 }
 
 fn main() -> anyhow::Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    enable_background_purging()?;
+    enable_background_purging();
 
     // take_hook() returns the default hook in case when a custom one is not set
     let orig_hook = panic::take_hook();
@@ -101,6 +107,6 @@ fn main() -> anyhow::Result<()> {
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 #[test]
 fn idle_arenas_have_background_purging() {
-    enable_background_purging().unwrap();
+    enable_background_purging();
     assert!(tikv_jemalloc_ctl::background_thread::read().unwrap());
 }
