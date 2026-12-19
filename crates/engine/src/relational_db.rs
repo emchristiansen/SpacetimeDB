@@ -2884,6 +2884,56 @@ mod tests {
     use tests::tests_utils::TestHistory;
 
     #[tokio::test]
+    async fn live_compressor_compresses_only_the_completed_segment() -> ResultTest<()> {
+        use spacetimedb_durability::Durability as _;
+        use spacetimedb_fs_utils::compression::CompressReader;
+
+        let temp = TempDir::new()?;
+        let dir = ReplicaDir::from_path_unchecked(temp.path());
+        let root = dir.commit_log();
+        let options = commitlog::Options {
+            max_segment_size: 4096,
+            ..Default::default()
+        };
+        // Fill one segment with a single commit, then rotate on the next commit.
+        let writer = Commitlog::open(root.clone(), options, None)?;
+        let record = txdata::Txdata::<ProductValue> {
+            inputs: None,
+            outputs: None,
+            mutations: None,
+        };
+        writer.commit((0..4096).map(|offset| (offset, record.clone())))?;
+        writer.commit([(4096, record)])?;
+        writer.flush_and_sync()?;
+        drop(writer);
+
+        let runtime = Handle::tokio_current();
+        let (log, _disk_size) = local_durability(dir, runtime.clone(), None).await?;
+        assert_eq!(log.existing_segment_offsets()?, [0, 4096]);
+        let compressed = |offset| -> io::Result<bool> {
+            let file = std::fs::File::open(root.segment(offset))?;
+            Ok(CompressReader::new(file)?.is_compressed())
+        };
+        assert!(!compressed(0)?);
+        let (sender, receiver) = watch::channel(Some(0));
+        let mut compressor = std::pin::pin!(snapshot_watching_commitlog_compressor(
+            receiver,
+            None,
+            None,
+            log.clone(),
+            runtime,
+        ));
+        assert!(futures::poll!(compressor.as_mut()).is_pending());
+        sender.send_replace(Some(4096));
+        drop(sender);
+        compressor.await;
+        assert!(compressed(0)?);
+        assert!(!compressed(4096)?);
+        log.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn idle_compressor_releases_retired_log() -> ResultTest<()> {
         use spacetimedb_durability::Durability as _;
 
