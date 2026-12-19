@@ -2082,7 +2082,7 @@ macro_rules! call_pooled_instance {
 impl ModuleHost {
     pub(super) fn new(
         module: ModuleWithInstance,
-        on_panic: impl Fn() + Send + Sync + 'static,
+        on_panic: impl Fn(Arc<ModuleInfo>) + Send + Sync + 'static,
         database_identity: Identity,
     ) -> Self {
         let info;
@@ -2133,7 +2133,8 @@ impl ModuleHost {
                 })))
             }
         };
-        let on_panic = Arc::new(on_panic);
+        let panic_info = info.clone();
+        let on_panic = Arc::new(move || on_panic(panic_info.clone()));
 
         ModuleHost {
             info,

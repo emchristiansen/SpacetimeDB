@@ -421,12 +421,9 @@ impl ControlDb {
     }
 
     pub fn get_replica_by_id(&self, replica_id: u64) -> Result<Option<Replica>> {
-        for di in self.get_replicas()? {
-            if di.id == replica_id {
-                return Ok(Some(di));
-            }
-        }
-        Ok(None)
+        let tree = self.db.open_tree("replica")?;
+        let bytes = tree.get(replica_id.to_be_bytes())?;
+        Ok(bytes.as_deref().map(bsatn::from_slice).transpose()?)
     }
 
     pub fn get_leader_replica_by_database(&self, database_id: u64) -> Option<Replica> {
