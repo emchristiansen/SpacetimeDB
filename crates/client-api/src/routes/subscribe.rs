@@ -662,8 +662,8 @@ async fn ws_client_actor_inner(
     log::trace!("Client connection ended: {client_id}");
 }
 
-/// How long to wait for the close handshake to complete after the server
-/// initiated a close due to idle timeout, before tearing down the connection.
+/// Reuse the existing ten-second WebSocket close grace for module exit and idle timeout.
+/// This short protocol deadline is an exception because a stalled peer pins the entire retired database.
 const SERVER_CLOSE_GRACE: Duration = Duration::from_secs(10);
 
 /// The main `select!` loop of the websocket client actor.
@@ -786,10 +786,9 @@ async fn ws_main_loop<HotswapWatcher>(
     let mut ping_interval = tokio::time::interval(state.config.ping_interval);
     // Arm the first hotswap watcher.
     let watch_hotswap = hotswap();
-    // Deadline for the close handshake to complete after we initiated a close
-    // due to idle timeout. Armed if and when the idle timer fires.
+    // Both server-initiated closes must bound how long a peer can retain the module.
     let close_grace = sleep_until(Instant::now());
-    let mut timed_out = false;
+    let mut server_closing = false;
 
     let idle_timer = state.idle_timer();
 
@@ -798,7 +797,7 @@ async fn ws_main_loop<HotswapWatcher>(
     pin_mut!(close_grace);
 
     loop {
-        let closed = state.closed();
+        let closed = server_closing || state.closed();
 
         tokio::select! {
             // Drive send and receive tasks to completion,
@@ -832,7 +831,7 @@ async fn ws_main_loop<HotswapWatcher>(
             // close handshake carrying the reason, so well-behaved clients can
             // report why they were disconnected. Give the handshake a grace
             // period to complete before tearing the connection down.
-            _ = &mut idle_timer, if !timed_out => {
+            _ = &mut idle_timer, if !server_closing => {
                 log::warn!("Client {} timed out, closing", state.client_id);
                 WORKER_METRICS
                     .ws_clients_idle_timed_out
@@ -843,15 +842,15 @@ async fn ws_main_loop<HotswapWatcher>(
                     code: CloseCode::Away,
                     reason: "idle timeout".into(),
                 }));
-                timed_out = true;
+                server_closing = true;
                 close_grace.as_mut().reset(Instant::now() + SERVER_CLOSE_GRACE);
             },
 
-            // The close handshake initiated on idle timeout did not complete
+            // The server-initiated close handshake did not complete
             // in time; tear the connection down.
-            _ = &mut close_grace, if timed_out => {
+            _ = &mut close_grace, if server_closing => {
                 log::warn!(
-                    "Client {} did not complete close handshake after idle timeout, aborting",
+                    "Client {} did not complete close handshake after server close, aborting",
                     state.client_id
                 );
                 break;
@@ -869,6 +868,9 @@ async fn ws_main_loop<HotswapWatcher>(
                         reason: "module exited".into()
                     };
                     unordered_tx(close.into());
+                    server_closing = true;
+                    close_grace.as_mut().reset(Instant::now() + SERVER_CLOSE_GRACE);
+                    continue;
                 }
                 watch_hotswap.set(hotswap());
             },
@@ -2689,6 +2691,29 @@ mod tests {
             elapsed.as_millis(),
             expected_timeout.as_millis()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_exit_bounds_the_wait_for_an_unresponsive_peer() {
+        let state = Arc::new(actor_state_with_disconnect_recorder(55, <_>::default()));
+        let start = tokio::time::Instant::now();
+        let mut closes = Vec::new();
+        let frames = Mutex::new(&mut closes);
+        ws_main_loop(
+            state.clone(),
+            || async { Err(NoSuchModule) },
+            tokio::spawn(future::pending()),
+            tokio::spawn(future::pending()),
+            |message| {
+                if let UnorderedWsMessage::Close(frame) = message {
+                    frames.lock().unwrap().push(frame.reason.to_string());
+                    state.close();
+                }
+            },
+        )
+        .await;
+        assert_eq!(closes, ["module exited"]);
+        assert_eq!(start.elapsed(), SERVER_CLOSE_GRACE);
     }
 
     #[tokio::test(start_paused = true)] // see [NOTE: start_paused]
