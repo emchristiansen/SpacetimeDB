@@ -2196,13 +2196,15 @@ pub async fn snapshot_watching_commitlog_compressor(
     durability: LocalDurability,
     runtime: Handle,
 ) {
+    // The log's segment callback owns a snapshot sender.
+    // Holding the log while waiting for that sender to close keeps both alive forever.
+    let weak_durability = Arc::downgrade(&durability);
+    drop(durability);
     let mut prev_snapshot_offset = *snapshot_rx.borrow_and_update();
     while snapshot_rx.changed().await.is_ok() {
         let Some(snapshot_offset) = *snapshot_rx.borrow_and_update() else {
             continue;
         };
-        let durability = durability.clone();
-
         if let Some(snap_tx) = &mut snap_tx
             && let Err(err) = snap_tx.try_send(snapshot_offset)
         {
@@ -2211,6 +2213,9 @@ pub async fn snapshot_watching_commitlog_compressor(
 
         let Some(prev) = prev_snapshot_offset.replace(snapshot_offset) else {
             continue;
+        };
+        let Some(durability) = weak_durability.upgrade() else {
+            break;
         };
 
         let res: io::Result<_> = asyncify(&runtime, move || {
@@ -2877,6 +2882,82 @@ mod tests {
     use spacetimedb_table::table::RowRef;
     use tempfile::TempDir;
     use tests::tests_utils::TestHistory;
+
+    #[tokio::test]
+    async fn live_compressor_compresses_only_the_completed_segment() -> ResultTest<()> {
+        use spacetimedb_durability::Durability as _;
+        use spacetimedb_fs_utils::compression::CompressReader;
+
+        let temp = TempDir::new()?;
+        let dir = ReplicaDir::from_path_unchecked(temp.path());
+        let root = dir.commit_log();
+        let options = commitlog::Options {
+            max_segment_size: 4096,
+            ..Default::default()
+        };
+        // Fill one segment with a single commit, then rotate on the next commit.
+        let writer = Commitlog::open(root.clone(), options, None)?;
+        let record = txdata::Txdata::<ProductValue> {
+            inputs: None,
+            outputs: None,
+            mutations: None,
+        };
+        writer.commit((0..4096).map(|offset| (offset, record.clone())))?;
+        writer.commit([(4096, record)])?;
+        writer.flush_and_sync()?;
+        drop(writer);
+
+        let runtime = Handle::tokio_current();
+        let (log, _disk_size) = local_durability(dir, runtime.clone(), None).await?;
+        assert_eq!(log.existing_segment_offsets()?, [0, 4096]);
+        let compressed = |offset| -> io::Result<bool> {
+            let file = std::fs::File::open(root.segment(offset))?;
+            Ok(CompressReader::new(file)?.is_compressed())
+        };
+        assert!(!compressed(0)?);
+        let (sender, receiver) = watch::channel(Some(0));
+        let mut compressor = std::pin::pin!(snapshot_watching_commitlog_compressor(
+            receiver,
+            None,
+            None,
+            log.clone(),
+            runtime,
+        ));
+        assert!(futures::poll!(compressor.as_mut()).is_pending());
+        sender.send_replace(Some(4096));
+        drop(sender);
+        compressor.await;
+        assert!(compressed(0)?);
+        assert!(!compressed(4096)?);
+        log.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_compressor_releases_retired_log() -> ResultTest<()> {
+        use spacetimedb_durability::Durability as _;
+
+        let temp = TempDir::new()?;
+        let dir = ReplicaDir::from_path_unchecked(temp.path());
+        let runtime = Handle::tokio_current();
+        let repo = open_snapshot_repo(dir.snapshots(), Identity::ZERO, 0)?;
+        let worker = SnapshotWorker::new(repo, crate::snapshot::Compression::Disabled, runtime.clone());
+        let (log, disk_size) = local_durability(dir, runtime.clone(), Some(&worker)).await?;
+        let weak = Arc::downgrade(&log);
+        let mut compressor = std::pin::pin!(snapshot_watching_commitlog_compressor(
+            worker.subscribe(),
+            None,
+            None,
+            log.clone(),
+            runtime,
+        ));
+        assert!(futures::poll!(compressor.as_mut()).is_pending());
+        log.close().await;
+        drop((worker, disk_size, log));
+        assert!(weak.upgrade().is_none());
+        compressor.await;
+        Ok(())
+    }
 
     fn my_table(col_type: AlgebraicType) -> TableSchema {
         table("MyTable", ProductType::from([("my_col", col_type)]), |builder| builder)
