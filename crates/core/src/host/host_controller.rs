@@ -209,6 +209,7 @@ pub struct HostController {
     /// The [`ProgramStorage`] to query when instantiating a module.
     program_storage: ProgramStorage,
     initial_environment_source: Option<Arc<dyn InitialEnvironmentSource>>,
+    replica_exists: Option<Arc<dyn Fn(u64) -> anyhow::Result<bool> + Send + Sync>>,
     /// The [`EnergyMonitor`] used by this controller.
     energy_monitor: Arc<dyn EnergyMonitor>,
     /// The [`MemoryObserver`] used by this controller.
@@ -388,6 +389,7 @@ impl HostController {
             default_config,
             program_storage,
             initial_environment_source: None,
+            replica_exists: None,
             energy_monitor,
             memory_observer,
             persistence,
@@ -405,6 +407,12 @@ impl HostController {
     /// Install the initial environment source before this controller is shared.
     pub fn with_initial_environment_source(mut self, source: Arc<dyn InitialEnvironmentSource>) -> Self {
         self.initial_environment_source = Some(source);
+        self
+    }
+
+    /// Recheck a nomination under the host write lock before opening replica storage.
+    pub fn with_replica_check(mut self, exists: impl Fn(u64) -> anyhow::Result<bool> + Send + Sync + 'static) -> Self {
+        self.replica_exists = Some(Arc::new(exists));
         self
     }
 
@@ -805,7 +813,8 @@ impl HostController {
     /// and deregister it from the controller.
     #[tracing::instrument(level = "trace", skip_all)]
     pub async fn exit_module_host(&self, replica_id: u64, timeout: Duration) -> Result<(), anyhow::Error> {
-        let Some(lock) = self.hosts.lock().remove(&replica_id) else {
+        // Concurrent retirement must wait for the same shutdown before removing files.
+        let Some(lock) = self.hosts.lock().get(&replica_id).cloned() else {
             return Ok(());
         };
         // To debug the potential deadlock issue reported in
@@ -825,8 +834,17 @@ impl HostController {
         });
         defer!(warn_blocked.abort());
 
-        let shutdown = tokio::time::timeout(timeout, async {
-            let mut guard = lock.write_owned().await;
+        // The caller may time out or disconnect, but a second caller must still
+        // wait for the transaction barrier and durability shutdown.
+        let hosts = self.hosts.clone();
+        let shutdown = tokio::spawn(async move {
+            let mut guard = lock.write().await;
+            defer! {
+                let mut hosts = hosts.lock();
+                if hosts.get(&replica_id).is_some_and(|cell| Arc::ptr_eq(cell, &lock)) {
+                    hosts.remove(&replica_id);
+                }
+            }
             let Some(host) = guard.take() else {
                 return;
             };
@@ -852,16 +870,10 @@ impl HostController {
             .await;
             module.relational_db().shutdown().await;
             info!("replica={replica_id} database={database_identity} module host exited");
-        })
-        .await;
-
-        if shutdown.is_err() {
-            warn!(
-                "replica={replica_id} shutdown timed out after {}s",
-                start.elapsed().as_secs_f32()
-            );
-        }
-
+        });
+        tokio::time::timeout(timeout, shutdown)
+            .await
+            .with_context(|| format!("replica={replica_id} shutdown timed out after {timeout:?}"))??;
         Ok(())
     }
 
@@ -973,6 +985,12 @@ impl HostController {
     }
 
     async fn try_init_host(&self, database: Database, replica_id: u64) -> anyhow::Result<HostInit> {
+        // A lookup or update may have read the replica before DELETE revoked it.
+        if let Some(exists) = self.replica_exists.clone()
+            && !asyncify(move || exists(replica_id)).await?
+        {
+            bail!("replica {replica_id} was removed before launch");
+        }
         let database_identity = database.database_identity;
         record_module_host_init_attempt(database_identity);
 

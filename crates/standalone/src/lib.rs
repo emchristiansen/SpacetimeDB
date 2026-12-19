@@ -112,6 +112,7 @@ impl StandaloneEnv {
                 .with_table_storage(open_table_storage)
                 .with_file_store_config(config.file_store),
         );
+        let replicas = control_db.clone();
         let host_controller = HostController::new(
             data_dir,
             config.db_config,
@@ -123,7 +124,8 @@ impl StandaloneEnv {
             page_pool,
             db_cores,
         )
-        .with_initial_environment_source(Arc::new(control_db.clone()));
+        .with_initial_environment_source(Arc::new(control_db.clone()))
+        .with_replica_check(move |id| Ok(replicas.get_replica_by_id(id)?.is_some()));
         let client_actor_index = ClientActorIndex::new();
         let jwt_keys = certs.get_or_create_keys()?;
 
@@ -426,7 +428,9 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
             database.owner_identity == *caller_identity,
             "database ownership changed before deletion"
         );
-        self.control_db.delete_database(database.id)?;
+        if self.control_db.delete_database(database.id)?.is_none() {
+            return Ok(());
+        }
 
         for instance in self.control_db.get_replicas_by_database(database.id)? {
             self.delete_replica(instance.id).await?;
@@ -682,9 +686,19 @@ impl StandaloneEnv {
 
     async fn delete_replica(&self, replica_id: u64) -> Result<(), anyhow::Error> {
         self.control_db.delete_replica(replica_id)?;
-        self.on_delete_replica(replica_id).await?;
-
-        Ok(())
+        // Once the nomination is gone, finish retirement even if the HTTP client disconnects.
+        // Reset also stops a host, but its old replica is still authoritative until the swap commits.
+        let controller = self.host_controller.clone();
+        tokio::spawn(async move {
+            controller.exit_module_host(replica_id, Duration::from_secs(60)).await?;
+            let dir = controller.data_dir.replica(replica_id);
+            match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err).with_context(|| format!("removing retired replica {replica_id} at {dir:?}")),
+            }
+        })
+        .await?
     }
 
     async fn on_insert_replica(&self, instance: &Replica) -> Result<(), anyhow::Error> {
@@ -701,10 +715,6 @@ impl StandaloneEnv {
     }
 
     async fn on_delete_replica(&self, replica_id: u64) -> anyhow::Result<()> {
-        // TODO(cloutiertyler): We should think about how to clean up
-        // replicas which have been deleted. This will just drop
-        // them from memory, but will not remove them from disk.  We need
-        // some kind of database lifecycle manager long term.
         self.host_controller
             .exit_module_host(replica_id, Duration::from_secs(30))
             .await?;
@@ -749,9 +759,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn ensure_init_grabs_lock() -> Result<()> {
-        let tempdir = TempDir::new()?;
+    fn test_config(tempdir: &TempDir) -> Result<(StandaloneOptions, CertificateAuthority, Arc<ServerDataDir>)> {
         // Use one subdir for keys and another for the data dir.
         let keys = tempdir.path().join("keys");
         let root = tempdir.path().join("data");
@@ -782,6 +790,58 @@ mod tests {
             v8: V8Config::default(),
         };
 
+        Ok((config, ca, data_dir))
+    }
+
+    #[tokio::test]
+    async fn delete_removes_only_the_retired_replica() -> Result<()> {
+        use spacetimedb_client_api::ControlStateWriteAccess;
+
+        let tempdir = TempDir::new()?;
+        let (mut config, ca, data_dir) = test_config(&tempdir)?;
+        config.db_config.storage = Storage::Disk;
+        let env = StandaloneEnv::init(config, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
+        let database = Database {
+            id: 0,
+            database_identity: Identity::ZERO,
+            owner_identity: Identity::ZERO,
+            host_type: HostType::Wasm,
+            initial_program: spacetimedb_lib::hash_bytes(b"module"),
+            bootstrap_generation: 0,
+        };
+        let (database, replica) =
+            env.control_db
+                .upsert_database_with_environment(database, None, EnvironmentMap::default(), &[])?;
+        let dir = data_dir.replica(replica.id);
+        let sibling = data_dir.replica(replica.id + 1);
+        fs::create_dir_all(dir.commit_log())?;
+        fs::write(dir.commit_log().0.join("segment"), b"data")?;
+        fs::create_dir_all(&sibling)?;
+
+        // A reset can still fail after stopping the host.
+        env.on_delete_replica(replica.id).await?;
+        assert!(dir.0.is_dir());
+        env.delete_database(&database.owner_identity, &database.database_identity)
+            .await?;
+        assert!(!dir.0.try_exists()?);
+        assert!(sibling.0.is_dir());
+        assert!(env.control_db.get_replica_by_id(replica.id)?.is_none());
+
+        // A lookup that read the old nomination must not recreate the directory.
+        assert!(env
+            .host_controller
+            .get_or_launch_module_host(database, replica.id)
+            .await
+            .is_err());
+        assert!(!dir.0.try_exists()?);
+        env.delete_replica(replica.id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ensure_init_grabs_lock() -> Result<()> {
+        let tempdir = TempDir::new()?;
+        let (config, ca, data_dir) = test_config(&tempdir)?;
         let _env = StandaloneEnv::init(config.clone(), &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
         // Ensure that we have a lock.
         assert!(
