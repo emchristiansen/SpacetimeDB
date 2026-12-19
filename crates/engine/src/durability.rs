@@ -6,7 +6,7 @@ use spacetimedb_commitlog::payload::{
     Txdata,
 };
 use spacetimedb_datastore::{execution_context::ReducerContext, traits::TxData};
-use spacetimedb_durability::Transaction;
+use spacetimedb_durability::{DurabilityExited, Transaction};
 use spacetimedb_lib::Identity;
 use spacetimedb_sats::ProductValue;
 
@@ -17,19 +17,19 @@ pub(super) fn request_durability(
     durability: &Durability,
     reducer_context: Option<ReducerContext>,
     tx_data: &Arc<TxData>,
-) {
+) -> Result<(), DurabilityExited> {
     let Some(tx_offset) = tx_data.tx_offset() else {
         let name = reducer_context.as_ref().map(|rcx| &rcx.name);
         debug_assert!(
             !tx_data.has_rows_or_connect_disconnect(name),
             "tx_data has no rows but has connect/disconnect: `{name:?}`"
         );
-        return;
+        return Ok(());
     };
     let tx_data = tx_data.clone();
     durability.append_tx(Box::new(move || {
         prepare_tx_data_for_durability(tx_offset, reducer_context, &tx_data)
-    }));
+    }))
 }
 
 pub(super) fn spawn_close(durability: Arc<Durability>, runtime: &Handle, database_identity: Identity) {

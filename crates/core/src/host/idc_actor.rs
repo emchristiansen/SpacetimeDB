@@ -951,7 +951,12 @@ mod tests {
     impl spacetimedb_durability::Durability for PendingDurability {
         type TxData = crate::db::relational_db::Txdata;
 
-        fn append_tx(&self, _: spacetimedb_durability::PreparedTx<Self::TxData>) {}
+        fn append_tx(
+            &self,
+            _: spacetimedb_durability::PreparedTx<Self::TxData>,
+        ) -> Result<(), spacetimedb_durability::DurabilityExited> {
+            Ok(())
+        }
 
         fn durable_tx_offset(&self) -> spacetimedb_durability::DurableOffset {
             self.0.clone().into()

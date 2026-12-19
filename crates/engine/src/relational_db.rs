@@ -72,6 +72,7 @@ use spacetimedb_table::tiered::TieredStorageConfig;
 use std::borrow::Cow;
 use std::io;
 use std::ops::RangeBounds;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub use super::persistence::{DiskSizeFn, Durability, Persistence};
@@ -153,6 +154,8 @@ pub struct RelationalDB {
     inner: Locking,
     durability: Option<Arc<Durability>>,
     durability_runtime: Option<Handle>,
+    // Serialize shutdown with the in-memory commit and its durability submission.
+    commits_closed: tokio::sync::RwLock<AtomicBool>,
     snapshot_worker: Option<SnapshotWorker>,
     /// File Storage, if this database supports it.
     files: Option<Arc<DatabaseFiles>>,
@@ -227,6 +230,7 @@ impl RelationalDB {
         Self {
             inner,
             durability,
+            commits_closed: Default::default(),
             durability_runtime,
             snapshot_worker,
             files,
@@ -472,19 +476,20 @@ impl RelationalDB {
     /// Otherwise, it instructs the durability layer to shut down
     /// and waits until all outstanding transactions are reported as durable.
     ///
-    /// After calling this method, calling [Self::commit_tx_downgrade] or
-    /// [Self::commit_tx] will panic.
+    /// A durable database rejects subsequent commits with [DBError::DurabilityGone].
     ///
     /// Returns `None` if the database is in-memory only,
     /// or nothing has been durably persisted yet.
     ///
     /// Returns the durable [TxOffset] in a `Some` otherwise.
     pub async fn shutdown(&self) -> Option<TxOffset> {
-        // File maintenance commits, which panics once the durability is closed.
         if let Some(files) = &self.files {
             files.shut_down();
         }
         if let Some(durability) = &self.durability {
+            // An append may be waiting for space in the queue.
+            // Leave the runtime free to drain it while we wait for the commit.
+            self.commits_closed.write().await.store(true, Ordering::Release);
             return durability.close().await;
         }
 
@@ -568,7 +573,7 @@ impl RelationalDB {
         durability.append_tx(Box::new(move || Transaction {
             offset: tx_offset,
             txdata,
-        }));
+        }))?;
         Ok(())
     }
 
@@ -1029,6 +1034,42 @@ impl RelationalDB {
         self.inner.release_tx(tx)
     }
 
+    // Shutdown may start after a caller acquires the transaction's write lock.
+    // Keep the gate until the append completes so shutdown cannot split a commit.
+    fn commit_with_durability<T>(
+        &self,
+        tx: MutTx,
+        commit: impl FnOnce(MutTx, &mut dyn FnMut(&Arc<TxData>)) -> spacetimedb_datastore::Result<T>,
+    ) -> Result<T, DBError> {
+        if self.durability.is_none() && self.files.is_none() {
+            return Ok(commit(tx, &mut |_| {})?);
+        }
+        // Only shutdown takes the exclusive lock.
+        let Some(closed) = self
+            .commits_closed
+            .try_read()
+            .ok()
+            .filter(|flag| !flag.load(Ordering::Acquire))
+        else {
+            let (_, metrics, reducer) = self.rollback_mut_tx(tx);
+            self.report_mut_tx_metrics(reducer, metrics, None);
+            return Err(durability::DurabilityExited.into());
+        };
+
+        let mut reducer = tx.ctx.reducer_context().cloned();
+        let mut submitted = Ok(());
+        let result = commit(tx, &mut |data| {
+            submitted = self.request_durability(reducer.take(), data);
+            // Mark the database closed before releasing the datastore write lock.
+            // An unexpected actor exit can reject an append after the in-memory merge.
+            if submitted.is_err() {
+                closed.store(true, Ordering::Release);
+            }
+        })?;
+        submitted?;
+        Ok(result)
+    }
+
     #[tracing::instrument(level = "trace", skip_all)]
     #[allow(clippy::type_complexity)]
     pub fn commit_tx(
@@ -1037,12 +1078,8 @@ impl RelationalDB {
     ) -> Result<Option<(TxOffset, Arc<TxData>, TxMetrics, Option<ReducerName>)>, DBError> {
         log::trace!("COMMIT MUT TX");
 
-        let reducer_context = tx.ctx.reducer_context().cloned();
-        // TODO: Never returns `None` -- should it?
         let Some((tx_offset, tx_data, tx_metrics, reducer, datastore_memory_bytes)) =
-            self.inner.commit_mut_tx_and_then(tx, |tx_data| {
-                self.request_durability(reducer_context, tx_data);
-            })?
+            self.commit_with_durability(tx, |tx, submit| self.inner.commit_mut_tx_and_then(tx, submit))?
         else {
             return Ok(None);
         };
@@ -1057,11 +1094,9 @@ impl RelationalDB {
     pub fn commit_tx_downgrade(&self, tx: MutTx, workload: Workload) -> Result<(Arc<TxData>, TxMetrics, Tx), DBError> {
         log::trace!("COMMIT MUT TX");
 
-        let reducer_context = tx.ctx.reducer_context().cloned();
-        let (tx_data, tx_metrics, tx, datastore_memory_bytes) =
-            self.inner.commit_mut_tx_downgrade_and_then(tx, workload, |tx_data| {
-                self.request_durability(reducer_context, tx_data);
-            })?;
+        let (tx_data, tx_metrics, tx, datastore_memory_bytes) = self.commit_with_durability(tx, |tx, submit| {
+            self.inner.commit_mut_tx_downgrade_and_then(tx, workload, submit)
+        })?;
 
         self.maybe_do_snapshot(&tx_data);
         self.observe_datastore_memory(datastore_memory_bytes);
@@ -1096,7 +1131,11 @@ impl RelationalDB {
             .map(|durability| durability.durable_tx_offset())
     }
 
-    fn request_durability(&self, reducer_context: Option<ReducerContext>, tx_data: &Arc<TxData>) {
+    fn request_durability(
+        &self,
+        reducer_context: Option<ReducerContext>,
+        tx_data: &Arc<TxData>,
+    ) -> Result<(), durability::DurabilityExited> {
         // Count staged bytes from the moment they commit, since they start persisting only once the
         // durability reaches the transaction.
         if let Some(files) = &self.files
@@ -1105,8 +1144,9 @@ impl RelationalDB {
             files.note_committed_staged(staged);
         }
         if let Some(durability) = &self.durability {
-            request_durability(durability.as_ref(), reducer_context, tx_data);
+            request_durability(durability.as_ref(), reducer_context, tx_data)?;
         }
+        Ok(())
     }
 
     /// Decide based on the `committed_state.next_tx_offset`
@@ -2910,6 +2950,20 @@ mod tests {
         stdb.create_table(&mut tx, my_table(AlgebraicType::I32))?;
         stdb.commit_tx(tx)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn late_commit_after_actor_exit() -> ResultTest<()> {
+        let stdb = TestDB::durable()?;
+        let mut tx = begin_mut_tx(&stdb);
+        stdb.create_table(&mut tx, my_table(AlgebraicType::I32))?;
+        // Close the actor independently of the database to exercise send failure.
+        let durability = stdb.durability.as_ref().unwrap();
+        stdb.runtime().unwrap().block_on(durability.close());
+        assert!(matches!(stdb.commit_tx(tx), Err(DBError::DurabilityGone(_))));
+        let tx = begin_mut_tx(&stdb);
+        assert!(matches!(stdb.commit_tx(tx), Err(DBError::DurabilityGone(_))));
         Ok(())
     }
 

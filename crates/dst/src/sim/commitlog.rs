@@ -12,7 +12,7 @@ use spacetimedb_commitlog::{
     segment::{FileLike, Header},
     Commitlog, Decoder, Options, Transaction,
 };
-use spacetimedb_durability::{Close, Durability, DurableOffset, History, PreparedTx};
+use spacetimedb_durability::{Close, Durability, DurabilityExited, DurableOffset, History, PreparedTx};
 use spacetimedb_engine::relational_db::Txdata;
 use spacetimedb_runtime::sync::watch;
 
@@ -69,11 +69,10 @@ impl InMemoryCommitlogHandle {
 impl Durability for InMemoryCommitlogHandle {
     type TxData = Txdata;
 
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>) {
-        assert!(
-            !self.inner.closed.load(Ordering::Acquire),
-            "in-memory commitlog durability is closed"
-        );
+    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(DurabilityExited);
+        }
 
         let tx = tx.into_transaction();
         self.inner.log.commit([tx]).expect("in-memory commitlog append failed");
@@ -83,6 +82,7 @@ impl Durability for InMemoryCommitlogHandle {
             .flush_and_sync()
             .expect("in-memory commitlog flush failed");
         let _ = self.inner.durable_tx.send(durable_offset);
+        Ok(())
     }
 
     fn durable_tx_offset(&self) -> DurableOffset {

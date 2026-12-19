@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{instrument, Span};
 
-use crate::{Close, Durability, DurableOffset, History, PreparedTx, TxOffset};
+use crate::{Close, Durability, DurabilityExited, DurableOffset, History, PreparedTx, TxOffset};
 
 pub use spacetimedb_commitlog::repo::{OnNewSegmentFn, SizeOnDisk};
 
@@ -354,9 +354,10 @@ where
 {
     type TxData = Txdata<T>;
 
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>) {
-        self.queue.send_blocking(tx).expect("local durability: actor vanished");
+    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited> {
+        self.queue.send_blocking(tx).map_err(|_| DurabilityExited)?;
         self.queue_depth.fetch_add(1, Relaxed);
+        Ok(())
     }
 
     fn durable_tx_offset(&self) -> DurableOffset {

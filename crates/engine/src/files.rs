@@ -28,7 +28,7 @@ use spacetimedb_datastore::system_tables::{
     StFileStagedRow, StUploadFields, StUploadRow, TimestampViaI64, ST_FILE_DELETED_ID, ST_FILE_ID, ST_FILE_STAGED_ID,
     ST_UPLOAD_ID,
 };
-use spacetimedb_durability::{Close, DurableOffset, PreparedTx};
+use spacetimedb_durability::{Close, DurabilityExited, DurableOffset, PreparedTx};
 pub use spacetimedb_file_store::{
     ByteStream, FileStore, LocalFileStore, NullFileStore, ReclaimStats, Spool, SpoolDir, Spooled, StoredObject,
 };
@@ -240,7 +240,7 @@ impl DatabaseFiles {
 
     /// Runs `f` unless the database is closing, and holds off [`Self::shut_down`] until `f` returns.
     ///
-    /// Maintenance commits through this, because committing after the durability is closed panics.
+    /// This lets maintenance finish its current commit before durability closes.
     fn unless_shut_down<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         let shut_down = self.shut_down.borrow();
         (!*shut_down).then(f)
@@ -827,14 +827,14 @@ fn persist_inserted_files(files: &Arc<DatabaseFiles>, runtime: &Handle, txdata: 
 impl spacetimedb_durability::Durability for FilePersistingDurability {
     type TxData = Txdata;
 
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>) {
+    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited> {
         let files = self.files.clone();
         let runtime = self.runtime.clone();
         self.inner.append_tx(Box::new(move || {
             let tx = tx.into_transaction();
             persist_inserted_files(&files, &runtime, &tx.txdata);
             tx
-        }));
+        }))
     }
 
     fn durable_tx_offset(&self) -> DurableOffset {
@@ -1077,9 +1077,10 @@ mod tests {
     impl spacetimedb_durability::Durability for ManualDurability {
         type TxData = Txdata;
 
-        fn append_tx(&self, tx: PreparedTx<Txdata>) {
+        fn append_tx(&self, tx: PreparedTx<Txdata>) -> Result<(), DurabilityExited> {
             // A real durability converts the payload before reporting it durable; do it right away.
             tx.into_transaction();
+            Ok(())
         }
 
         fn durable_tx_offset(&self) -> DurableOffset {
@@ -1241,8 +1242,8 @@ mod tests {
         let mut confirmed = durability.durable_tx_offset();
 
         // A transaction that creates a file, and one after it without files.
-        durability.append_tx(tx(0, &[b"hello"], &[b"hello"]));
-        durability.append_tx(tx(1, &[], &[]));
+        durability.append_tx(tx(0, &[b"hello"], &[b"hello"])).unwrap();
+        durability.append_tx(tx(1, &[], &[])).unwrap();
         inner.make_durable(1);
         tokio::time::timeout(Duration::from_secs(5), confirmed.wait_for(1))
             .await
@@ -1310,7 +1311,7 @@ mod tests {
         );
 
         // The durability reaches the transaction: the bytes move to in flight, and are counted once.
-        durability.append_tx(tx(0, &[b"8 bytes!"], &[b"8 bytes!"]));
+        durability.append_tx(tx(0, &[b"8 bytes!"], &[b"8 bytes!"])).unwrap();
         settle().await;
         assert!(files.has_room_to_stage(2));
         assert!(!files.has_room_to_stage(3));
@@ -1332,7 +1333,7 @@ mod tests {
         let confirmed = durability.durable_tx_offset();
 
         // The file persists quickly, but the log hasn't made the transaction durable yet.
-        durability.append_tx(tx(0, &[b"x"], &[b"x"]));
+        durability.append_tx(tx(0, &[b"x"], &[b"x"])).unwrap();
         settle().await;
         assert_eq!(confirmed.last_seen(), None);
         inner.make_durable(0);
@@ -1351,7 +1352,7 @@ mod tests {
         let mut confirmed = durability.durable_tx_offset();
 
         // A row naming a file that nobody staged and the store doesn't have.
-        durability.append_tx(tx(0, &[b"uploaded"], &[]));
+        durability.append_tx(tx(0, &[b"uploaded"], &[])).unwrap();
         inner.make_durable(0);
         tokio::time::timeout(Duration::from_secs(5), confirmed.wait_for(0))
             .await
@@ -1376,8 +1377,10 @@ mod tests {
         let durability = FilePersistingDurability::new(inner.clone(), files.clone(), runtime);
         let hash = content_hash(b"just created");
 
-        durability.append_tx(tx(0, &[b"just created"], &[b"just created"]));
-        durability.append_tx(tx(1, &[b"just created"], &[]));
+        durability
+            .append_tx(tx(0, &[b"just created"], &[b"just created"]))
+            .unwrap();
+        durability.append_tx(tx(1, &[b"just created"], &[])).unwrap();
         inner.make_durable(1);
         settle().await;
         assert!(!files.is_known_missing(&hash));
@@ -1852,7 +1855,7 @@ mod tests {
 
         let inner = ManualDurability::new();
         let durability = FilePersistingDurability::new(inner.clone(), files.clone(), runtime);
-        durability.append_tx(tx(0, &[b"hello"], &[b"hello"]));
+        durability.append_tx(tx(0, &[b"hello"], &[b"hello"])).unwrap();
         settle().await;
         assert!(files.uploads.lock().in_flight.contains(&hash));
 

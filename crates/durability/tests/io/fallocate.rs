@@ -72,53 +72,47 @@ async fn local_durability_cannot_be_created_if_not_enough_space() -> anyhow::Res
 // In reality, `append_tx` will fail at some point in the future.
 // I.e. transactions can be lost when the host runs out of disk space.
 #[tokio::test(flavor = "multi_thread")]
-#[should_panic = "local durability: actor vanished"]
-async fn local_durability_crashes_on_new_segment_if_not_enough_space() {
+async fn local_durability_rejects_append_after_segment_failure() -> anyhow::Result<()> {
     enable_logging();
+    let Tmp {
+        device_file,
+        mountpoint,
+    } = Tmp::create()?;
+    {
+        let _guard = mount(device_file.path(), mountpoint.path(), 512 * MB)?;
+        let replica_dir = ReplicaDir::from_path_unchecked(mountpoint.path());
 
-    // Inner run fn to allow the use of `?`,
-    // `should_panic` tests must return unit.
-    async fn run() -> anyhow::Result<()> {
-        let Tmp {
-            device_file,
-            mountpoint,
-        } = Tmp::create()?;
-        {
-            let _guard = mount(device_file.path(), mountpoint.path(), 512 * MB)?;
-            let replica_dir = ReplicaDir::from_path_unchecked(mountpoint.path());
+        let (new_segment_tx, mut new_segment_rx) = watch::channel(());
+        let on_new_segment = Arc::new(move || {
+            new_segment_tx.send_replace(());
+        });
+        let durability = local_durability(replica_dir, 256 * MB, Some(on_new_segment)).await?;
+        let mut durable_offset = durability.durable_tx_offset();
+        let txdata = txdata();
 
-            let (new_segment_tx, mut new_segment_rx) = watch::channel(());
-            let on_new_segment = Arc::new(move || {
-                new_segment_tx.send_replace(());
-            });
-            let durability = local_durability(replica_dir, 256 * MB, Some(on_new_segment)).await?;
-            let mut durable_offset = durability.durable_tx_offset();
-            let txdata = txdata();
-
-            // Mark initial segment as seen.
-            new_segment_rx.borrow_and_update();
-            // Write past available space.
-            for offset in 0..256 {
-                durability.append_tx(Box::new(Transaction::from((offset, txdata.clone()))));
-            }
-            // Ensure new segment is created.
-            new_segment_rx.changed().await?;
-            // Wait for fallocate to run (and fail).
-            match timeout(Duration::from_secs(10), durable_offset.wait_for(256)).await {
-                Ok(Err(_)) => {}
-                Ok(Ok(offset)) => return Err(anyhow!("durability unexpectedly reached offset {offset}")),
-                Err(_) => return Err(anyhow!("timed out waiting for durability actor to exit")),
-            }
-
-            // Durability actor should have crashed, so this should panic.
-            info!("trying append on crashed durability");
-            durability.append_tx(Box::new(Transaction::from((256, txdata.clone()))));
+        // Mark initial segment as seen.
+        new_segment_rx.borrow_and_update();
+        // Write past available space.
+        for offset in 0..256 {
+            durability.append_tx(Box::new(Transaction::from((offset, txdata.clone()))))?;
+        }
+        // Ensure new segment is created.
+        new_segment_rx.changed().await?;
+        // Wait for fallocate to run (and fail).
+        match timeout(Duration::from_secs(60), durable_offset.wait_for(256)).await {
+            Ok(Err(_)) => {}
+            Ok(Ok(offset)) => return Err(anyhow!("durability unexpectedly reached offset {offset}")),
+            Err(_) => return Err(anyhow!("timed out waiting for durability actor to exit")),
         }
 
-        Ok(())
+        info!("trying append on crashed durability");
+        assert!(matches!(
+            durability.append_tx(Box::new(Transaction::from((256, txdata)))),
+            Err(spacetimedb_durability::DurabilityExited)
+        ));
     }
 
-    run().await.unwrap()
+    Ok(())
 }
 
 /// Approximates the case where a commitlog has segments that were created

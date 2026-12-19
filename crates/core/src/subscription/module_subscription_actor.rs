@@ -4663,6 +4663,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn late_commit_after_shutdown() -> anyhow::Result<()> {
+        let test_db = TestDB::durable()?;
+        let runtime = test_db.runtime().unwrap();
+        let _guard = runtime.enter();
+        let db = &test_db.db;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        let table = db.create_table_for_test("T", &[("a", AlgebraicType::U8)], &[])?;
+        let (client, _receiver) = client_connection(client_id_from_u8(1), db);
+
+        // A queued call can acquire the write lock after the host's final lock barrier.
+        let mut tx = begin_mut_tx(db);
+        insert(db, &mut tx, table, &product![1_u8])?;
+        runtime.block_on(db.shutdown());
+        let result = subs.commit_and_broadcast_event(Some(client), module_event(), tx);
+        assert!(matches!(result, Err(DBError::DurabilityGone(_))));
+        with_read_only(db, |tx| assert_eq!(db.iter(tx, table).unwrap().count(), 0));
+        Ok(())
+    }
+
     /// Asserts that a subscription holds a tx handle for the entire length of its evaluation.
     #[test]
     fn test_tx_subscription_ordering() -> ResultTest<()> {

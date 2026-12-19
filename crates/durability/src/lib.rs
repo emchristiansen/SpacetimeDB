@@ -133,7 +133,7 @@ pub trait Durability: Send + Sync {
     /// This method must never block, and accept new transactions even if they
     /// cannot be made durable immediately.
     ///
-    /// Errors may be signalled by panicking.
+    /// Returns [DurabilityExited] if the transaction could not be queued.
     //
     // TODO: Support batches of txs, i.e. commits.
     //
@@ -144,7 +144,7 @@ pub trait Durability: Send + Sync {
     // (i.e. a torn write will corrupt all transactions contained in it), and it
     // is very unclear when it is both correct and beneficial to bundle more
     // than a single transaction into a commit.
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>);
+    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited>;
 
     /// Obtain a handle to the [DurableOffset].
     fn durable_tx_offset(&self) -> DurableOffset;
@@ -152,12 +152,12 @@ pub trait Durability: Send + Sync {
     /// Asynchronously request the durability to shut down, without dropping it.
     ///
     /// Shall close any internal channels, such that it is no longer possible to
-    /// append new data (i.e. [Durability::append_tx] shall panic).
+    /// append new data.
     /// Then, drains the internal queues and attempts to make the remaining data
     /// durable. Resolves to the durable [TxOffset].
     ///
     /// When the returned future resolves, calls to [Durability::append_tx] must
-    /// panic, and calling [DurableOffset::last_seen] must return the same value
+    /// return [DurabilityExited], and calling [DurableOffset::last_seen] must return the same value
     /// as the future's output.
     ///
     /// Repeatedly calling `close` on an already closed [Durability] shall
