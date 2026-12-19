@@ -685,12 +685,17 @@ impl StandaloneEnv {
     }
 
     async fn delete_replica(&self, replica_id: u64) -> Result<(), anyhow::Error> {
+        self.delete_replica_with_timeout(replica_id, Duration::from_secs(60))
+            .await
+    }
+
+    async fn delete_replica_with_timeout(&self, replica_id: u64, timeout: Duration) -> anyhow::Result<()> {
         self.control_db.delete_replica(replica_id)?;
         // Once the nomination is gone, finish retirement even if the HTTP client disconnects.
         // Reset also stops a host, but its old replica is still authoritative until the swap commits.
         let controller = self.host_controller.clone();
         tokio::spawn(async move {
-            controller.exit_module_host(replica_id, Duration::from_secs(60)).await?;
+            controller.exit_module_host(replica_id, timeout).await?;
             let dir = controller.data_dir.replica(replica_id);
             match tokio::fs::remove_dir_all(&dir).await {
                 Ok(()) => Ok(()),
@@ -755,6 +760,9 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use spacetimedb::db::Storage;
+    use spacetimedb::host::module_host::ModuleHost;
+    use spacetimedb_datastore::execution_context::Workload;
+    use spacetimedb_paths::server::ReplicaDir;
     use spacetimedb_paths::{cli::*, FromPathUnchecked};
     use std::fs;
     use tempfile::TempDir;
@@ -791,6 +799,103 @@ mod tests {
         };
 
         Ok((config, ca, data_dir))
+    }
+
+    async fn live_replica(tempdir: &TempDir) -> Result<(Arc<StandaloneEnv>, ModuleHost, u64, ReplicaDir)> {
+        let (mut config, ca, data_dir) = test_config(tempdir)?;
+        config.db_config.storage = Storage::Disk;
+        let env = StandaloneEnv::init(config, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
+        // The empty module never makes inter-database calls.
+        env.configure_idc(0)?;
+        let definition = spacetimedb_lib::RawModuleDef::V9(Default::default());
+        let bytes = spacetimedb_lib::bsatn::to_vec(&definition)?;
+        let program = format!(
+            r#"import {{ register_hooks }} from "spacetime:sys@1.0";
+            register_hooks({{
+                __call_reducer__() {{}},
+                __describe_module__() {{ return new Uint8Array({bytes:?}); }}
+            }});"#
+        );
+        let database = Database {
+            id: 0,
+            database_identity: Identity::ZERO,
+            owner_identity: Identity::ZERO,
+            host_type: HostType::Js,
+            initial_program: env.program_store.put(program.as_bytes()).await?,
+            bootstrap_generation: 0,
+        };
+        let (database, replica) =
+            env.control_db
+                .upsert_database_with_environment(database, None, EnvironmentMap::default(), &[])?;
+        let host = env
+            .host_controller
+            .get_or_launch_module_host_with_bootstrap(database, replica.id)
+            .await?;
+        if let Some(completion) = host.bootstrap_completion {
+            completion.wait().await?;
+        }
+        let dir = data_dir.replica(replica.id);
+        assert!(dir.commit_log().0.is_dir());
+        Ok((env, host.module, replica.id, dir))
+    }
+
+    #[tokio::test]
+    async fn delete_waits_for_open_transaction() -> Result<()> {
+        use spacetimedb_client_api::ControlStateWriteAccess;
+
+        let temp = TempDir::new()?;
+        let (env, host, _id, dir) = live_replica(&temp).await?;
+        let db = host.relational_db();
+        let tx = db.begin_tx(Workload::Internal);
+        let delete = tokio::spawn(async move { env.delete_database(&Identity::ZERO, &Identity::ZERO).await });
+        host.exited().await;
+        assert!(!delete.is_finished());
+        assert!(dir.commit_log().0.is_dir());
+        let _ = db.release_tx(tx);
+        delete.await??;
+        assert!(!dir.0.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_timeout_preserves_files_after_shutdown() -> Result<()> {
+        let temp = TempDir::new()?;
+        let (env, host, id, dir) = live_replica(&temp).await?;
+        let db = host.relational_db();
+        let tx = db.begin_tx(Workload::Internal);
+        // Test-only timeout exception to force expiration while the transaction holds the barrier.
+        let error = env.delete_replica_with_timeout(id, Duration::ZERO).await.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!(dir.commit_log().0.is_dir());
+        host.exited().await;
+        let _ = db.release_tx(tx);
+        // A second exit joins the detached shutdown without requesting file removal.
+        env.host_controller
+            .exit_module_host(id, Duration::from_secs(60))
+            .await?;
+        assert!(!env.host_controller.managed_replicas().contains(&id));
+        assert!(dir.commit_log().0.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_reports_non_directory_before_removal() -> Result<()> {
+        let temp = TempDir::new()?;
+        let (env, host, id, dir) = live_replica(&temp).await?;
+        // Fail before recursion starts, since a later error can leave a partial tree.
+        let saved = temp.path().join("saved");
+        fs::rename(&dir, &saved)?;
+        fs::write(&dir, b"obstruction")?;
+        let error = env.delete_replica(id).await.unwrap_err();
+        host.exited().await;
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert_eq!(fs::read(&dir)?, b"obstruction");
+        assert!(saved.join("clog").is_dir());
+        Ok(())
     }
 
     #[tokio::test]

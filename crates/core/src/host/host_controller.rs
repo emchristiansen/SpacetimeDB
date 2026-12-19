@@ -80,6 +80,37 @@ type HostCell = Arc<AsyncRwLock<Option<Host>>>;
 /// The registry of all running hosts.
 type Hosts = Arc<Mutex<IntMap<u64, HostCell>>>;
 
+enum HostAccess {
+    Launch,
+    Retire,
+}
+
+/// A reset may have removed the cell while we were queued on its lock.
+/// Keep the registration stable from the nomination check through host installation.
+async fn lock_registered_host(
+    hosts: &Hosts,
+    replica_id: u64,
+    access: HostAccess,
+) -> Option<OwnedRwLockWriteGuard<Option<Host>>> {
+    loop {
+        let cell = {
+            let mut hosts = hosts.lock();
+            match access {
+                HostAccess::Launch => hosts.entry(replica_id).or_default().clone(),
+                HostAccess::Retire => hosts.get(&replica_id)?.clone(),
+            }
+        };
+        let guard = cell.clone().write_owned().await;
+        if hosts
+            .lock()
+            .get(&replica_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            return Some(guard);
+        }
+    }
+}
+
 pub type ExternalDurability = (Arc<dyn Durability<TxData = Txdata>>, DiskSizeFn);
 
 #[async_trait]
@@ -705,8 +736,6 @@ impl HostController {
             program.hash
         );
 
-        let database_identity = database.database_identity;
-
         self.update_module_inner(database, replica_id, async move |this, mut host| {
             let update_result = async {
                 let module = host.module.borrow().clone();
@@ -726,7 +755,7 @@ impl HostController {
                     program,
                     policy,
                     this.energy_monitor.clone(),
-                    this.unregister_fn(replica_id, database_identity),
+                    this.unregister_fn(replica_id),
                     this.db_cores.take(),
                     environment,
                 )
@@ -813,10 +842,6 @@ impl HostController {
     /// and deregister it from the controller.
     #[tracing::instrument(level = "trace", skip_all)]
     pub async fn exit_module_host(&self, replica_id: u64, timeout: Duration) -> Result<(), anyhow::Error> {
-        // Concurrent retirement must wait for the same shutdown before removing files.
-        let Some(lock) = self.hosts.lock().get(&replica_id).cloned() else {
-            return Ok(());
-        };
         // To debug the potential deadlock issue reported in
         // https://github.com/clockworklabs/SpacetimeDBPrivate/issues/2337
         // we'll log a warning every 5s if we can't acquire an exclusive lock.
@@ -837,44 +862,51 @@ impl HostController {
         // The caller may time out or disconnect, but a second caller must still
         // wait for the transaction barrier and durability shutdown.
         let hosts = self.hosts.clone();
-        let shutdown = tokio::spawn(async move {
-            let mut guard = lock.write().await;
-            defer! {
-                let mut hosts = hosts.lock();
-                if hosts.get(&replica_id).is_some_and(|cell| Arc::ptr_eq(cell, &lock)) {
-                    hosts.remove(&replica_id);
-                }
-            }
-            let Some(host) = guard.take() else {
-                return;
-            };
-            let module = host.module.borrow().clone();
-            let info = module.info();
-
-            let database_identity = info.database_identity;
-            let table_names = info.module_def.tables().map(|t| t.name.deref());
-
-            // Ensure we clear the metrics even if the future is cancelled.
-            defer!(remove_database_gauges(&database_identity, table_names));
-
-            info!("replica={replica_id} database={database_identity} exiting module");
-            module.replica_ctx().procedures_running.cancel();
-            module.exit().await;
-            info!("replica={replica_id} database={database_identity} exiting database");
-            // Procedures can't start a transaction once `procedures_running` is cancelled,
-            // so acquiring the lock waits for the ones still running to commit.
-            let db = module.relational_db().clone();
-            asyncify(move || {
-                let _ = db.rollback_mut_tx(db.begin_mut_tx(IsolationLevel::Serializable, Workload::Internal));
-            })
-            .await;
-            module.relational_db().shutdown().await;
-            info!("replica={replica_id} database={database_identity} module host exited");
-        });
+        let shutdown = tokio::spawn(Self::shutdown_registered_host(hosts, replica_id, None));
         tokio::time::timeout(timeout, shutdown)
             .await
             .with_context(|| format!("replica={replica_id} shutdown timed out after {timeout:?}"))??;
         Ok(())
+    }
+
+    async fn shutdown_registered_host(hosts: Hosts, replica_id: u64, panicked: Option<Arc<ModuleInfo>>) {
+        let Some(mut guard) = lock_registered_host(&hosts, replica_id, HostAccess::Retire).await else {
+            return;
+        };
+        // An old module can panic after a successful update in the same cell.
+        if let Some(expected) = panicked {
+            let Some(current) = guard.as_ref() else {
+                return;
+            };
+            if !Arc::ptr_eq(&current.module.borrow().info, &expected) {
+                return;
+            }
+            record_module_host_unexpected_exit(expected.database_identity);
+        }
+        // Only this path removes registrations, always under the cell's write lock.
+        defer! { hosts.lock().remove(&replica_id); }
+        let Some(host) = guard.take() else {
+            return;
+        };
+        let module = host.module.borrow().clone();
+        let info = module.info();
+        let database_identity = info.database_identity;
+        let table_names = info.module_def.tables().map(|t| t.name.deref());
+        // Ensure we clear the metrics even if the future is cancelled.
+        defer!(remove_database_gauges(&database_identity, table_names));
+        info!("replica={replica_id} database={database_identity} exiting module");
+        module.replica_ctx().procedures_running.cancel();
+        module.exit().await;
+        info!("replica={replica_id} database={database_identity} exiting database");
+        // Procedures can't start a transaction once `procedures_running` is cancelled,
+        // so acquiring the lock waits for the ones still running to commit.
+        let db = module.relational_db().clone();
+        asyncify(move || {
+            let _ = db.rollback_mut_tx(db.begin_mut_tx(IsolationLevel::Serializable, Workload::Internal));
+        })
+        .await;
+        module.relational_db().shutdown().await;
+        info!("replica={replica_id} database={database_identity} module host exited");
     }
 
     /// Get the [`ModuleHost`] identified by `replica_id` or return an error
@@ -951,17 +983,13 @@ impl HostController {
         self.hosts.lock().keys().copied().collect()
     }
 
-    /// On-panic callback passed to [`ModuleHost`]s created by this controller.
-    ///
-    /// Removes the module with the given `replica_id` from this controller.
-    fn unregister_fn(&self, replica_id: u64, database_identity: Identity) -> impl Fn() + Send + Sync + 'static + use<> {
+    /// A panic must wait behind any update or shutdown already holding the cell.
+    fn unregister_fn(&self, replica_id: u64) -> impl Fn(Arc<ModuleInfo>) + Send + Sync + 'static + use<> {
         let hosts = Arc::downgrade(&self.hosts);
-        move || {
-            let unregistered = hosts
-                .upgrade()
-                .is_some_and(|hosts| hosts.lock().remove(&replica_id).is_some());
-            if unregistered {
-                record_module_host_unexpected_exit(database_identity);
+        let runtime = tokio::runtime::Handle::current();
+        move |module| {
+            if let Some(hosts) = hosts.upgrade() {
+                runtime.spawn(Self::shutdown_registered_host(hosts, replica_id, Some(module)));
             }
         }
     }
@@ -971,8 +999,12 @@ impl HostController {
     /// This will time out after 5s to aid debugging of
     /// https://github.com/clockworklabs/SpacetimeDBPrivate/issues/2337
     async fn acquire_write_lock(&self, replica_id: u64) -> Result<OwnedRwLockWriteGuard<Option<Host>>, Elapsed> {
-        let lock = self.hosts.lock().entry(replica_id).or_default().clone();
-        timeout(Duration::from_secs(5), lock.write_owned()).await
+        timeout(Duration::from_secs(5), async {
+            lock_registered_host(&self.hosts, replica_id, HostAccess::Launch)
+                .await
+                .expect("launch creates a registration when absent")
+        })
+        .await
     }
 
     /// Acquire a read lock on the [HostCell] for `replica_id`.
@@ -1077,7 +1109,7 @@ async fn make_module_host(
     idc_sender: crate::host::idc_actor::IdcActorSender,
     program: Program,
     energy_monitor: Arc<dyn EnergyMonitor>,
-    unregister: impl Fn() + Send + Sync + 'static,
+    unregister: impl Fn(Arc<ModuleInfo>) + Send + Sync + 'static,
     core: AllocatedJobCore,
 ) -> anyhow::Result<(Program, ModuleHost)> {
     // `make_actor` is blocking, as it needs to compile the wasm to native code,
@@ -1150,7 +1182,7 @@ struct ModuleLauncher<F> {
     bsatn_rlb_pool: BsatnRowListBuilderPool,
 }
 
-impl<F: Fn() + Send + Sync + 'static> ModuleLauncher<F> {
+impl<F: Fn(Arc<ModuleInfo>) + Send + Sync + 'static> ModuleLauncher<F> {
     async fn launch_module(self) -> anyhow::Result<(Program, LaunchedModule)> {
         let db_identity = self.database.database_identity;
         info!(
@@ -1434,7 +1466,7 @@ impl Host {
                     database,
                     replica_id,
                     program,
-                    on_panic: host_controller.unregister_fn(replica_id, database_identity),
+                    on_panic: host_controller.unregister_fn(replica_id),
                     relational_db,
                     energy_monitor: energy_monitor.clone(),
                     memory_observer: memory_observer.clone(),
@@ -1464,7 +1496,7 @@ impl Host {
                     database: database.clone(),
                     replica_id,
                     program: program.clone(),
-                    on_panic: host_controller.unregister_fn(replica_id, database_identity),
+                    on_panic: host_controller.unregister_fn(replica_id),
                     relational_db: relational_db.clone(),
                     energy_monitor: energy_monitor.clone(),
                     memory_observer: memory_observer.clone(),
@@ -1488,7 +1520,7 @@ impl Host {
                             database,
                             replica_id,
                             program: program.clone(),
-                            on_panic: host_controller.unregister_fn(replica_id, database_identity),
+                            on_panic: host_controller.unregister_fn(replica_id),
                             relational_db: relational_db.clone(),
                             energy_monitor: energy_monitor.clone(),
                             memory_observer: memory_observer.clone(),
@@ -1631,7 +1663,7 @@ impl Host {
             // No need to register a callback here:
             // proper publishes use it to unregister a panicked module,
             // but this module is not registered in the first place.
-            on_panic: || log::error!("launch_module on_panic called for temporary publish in-memory instance"),
+            on_panic: |_| log::error!("launch_module on_panic called for temporary publish in-memory instance"),
             relational_db: Arc::new(db),
             energy_monitor: Arc::new(NullEnergyMonitor),
             memory_observer,
@@ -1663,7 +1695,7 @@ impl Host {
         program: Program,
         policy: MigrationPolicy,
         energy_monitor: Arc<dyn EnergyMonitor>,
-        on_panic: impl Fn() + Send + Sync + 'static,
+        on_panic: impl Fn(Arc<ModuleInfo>) + Send + Sync + 'static,
         core: AllocatedJobCore,
         environment: std::collections::BTreeMap<String, String>,
     ) -> anyhow::Result<UpdateDatabaseResult> {
@@ -1961,6 +1993,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn update_queued_behind_reset_keeps_delete_on_the_same_cell() {
+        let hosts = Hosts::default();
+        let id = 1;
+        let reset = lock_registered_host(&hosts, id, HostAccess::Launch).await.unwrap();
+        let mut update = std::pin::pin!(lock_registered_host(&hosts, id, HostAccess::Launch));
+        assert!(futures::poll!(update.as_mut()).is_pending());
+
+        // Reset unregisters while the old nomination is still present.
+        let detached = hosts.lock().remove(&id).unwrap();
+        drop(reset);
+        let updating = update.await.unwrap();
+        let registered = hosts.lock().get(&id).unwrap().clone();
+        assert!(!Arc::ptr_eq(&detached, &registered));
+        assert!(registered.try_write().is_err());
+
+        // DELETE revokes the nomination after the update checked it but before storage opens.
+        let mut delete = std::pin::pin!(HostController::shutdown_registered_host(hosts.clone(), id, None));
+        assert!(futures::poll!(delete.as_mut()).is_pending());
+        drop(updating);
+        delete.await;
+        assert!(!hosts.lock().contains_key(&id));
+    }
 
     fn reducer_call_result(outcome: ReducerOutcome) -> ReducerCallResult {
         ReducerCallResult {
