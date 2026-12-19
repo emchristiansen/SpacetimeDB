@@ -408,6 +408,8 @@ struct ActorState {
     config: WebSocketOptions,
     disconnect_recorder: Option<ClientDisconnectRecorder>,
     closed: AtomicBool,
+    // Unlike closed, this is set when the server queues a close, before the socket write.
+    server_deadline: tokio::sync::watch::Sender<Option<Instant>>,
     got_pong: AtomicBool,
     /// When the last `Ping` frame was written to the socket.
     /// Taken when the corresponding `Pong` arrives, to observe the roundtrip time.
@@ -429,6 +431,7 @@ impl ActorState {
             config,
             disconnect_recorder,
             closed: AtomicBool::new(false),
+            server_deadline: tokio::sync::watch::Sender::new(None),
             got_pong: AtomicBool::new(true),
             last_ping_sent: Mutex::new(None),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -441,6 +444,17 @@ impl ActorState {
 
     pub fn close(&self) -> bool {
         self.closed.swap(true, Ordering::Relaxed)
+    }
+
+    /// Only the first server close gets a frame and a deadline.
+    fn begin_server_close(&self) -> bool {
+        self.server_deadline.send_if_modified(|deadline| {
+            if deadline.is_some() || self.closed() {
+                return false;
+            }
+            *deadline = Some(Instant::now() + SERVER_CLOSE_GRACE);
+            true
+        })
     }
 
     pub fn set_ponged(&self) {
@@ -662,7 +676,7 @@ async fn ws_client_actor_inner(
     log::trace!("Client connection ended: {client_id}");
 }
 
-/// Reuse the existing ten-second WebSocket close grace for module exit and idle timeout.
+/// Reuse the existing ten-second WebSocket close grace for every server close.
 /// This short protocol deadline is an exception because a stalled peer pins the entire retired database.
 const SERVER_CLOSE_GRACE: Duration = Duration::from_secs(10);
 
@@ -786,18 +800,17 @@ async fn ws_main_loop<HotswapWatcher>(
     let mut ping_interval = tokio::time::interval(state.config.ping_interval);
     // Arm the first hotswap watcher.
     let watch_hotswap = hotswap();
-    // Both server-initiated closes must bound how long a peer can retain the module.
-    let close_grace = sleep_until(Instant::now());
-    let mut server_closing = false;
+    // The receive side can initiate a close even before this loop starts.
+    let mut deadlines = state.server_deadline.subscribe();
 
     let idle_timer = state.idle_timer();
 
     pin_mut!(watch_hotswap);
     pin_mut!(idle_timer);
-    pin_mut!(close_grace);
 
     loop {
-        let closed = server_closing || state.closed();
+        let deadline = *deadlines.borrow_and_update();
+        let closed = deadline.is_some() || state.closed();
 
         tokio::select! {
             // Drive send and receive tasks to completion,
@@ -831,7 +844,10 @@ async fn ws_main_loop<HotswapWatcher>(
             // close handshake carrying the reason, so well-behaved clients can
             // report why they were disconnected. Give the handshake a grace
             // period to complete before tearing the connection down.
-            _ = &mut idle_timer, if !server_closing => {
+            _ = &mut idle_timer, if !closed => {
+                if !state.begin_server_close() {
+                    continue;
+                }
                 log::warn!("Client {} timed out, closing", state.client_id);
                 WORKER_METRICS
                     .ws_clients_idle_timed_out
@@ -842,13 +858,13 @@ async fn ws_main_loop<HotswapWatcher>(
                     code: CloseCode::Away,
                     reason: "idle timeout".into(),
                 }));
-                server_closing = true;
-                close_grace.as_mut().reset(Instant::now() + SERVER_CLOSE_GRACE);
             },
+
+            _ = deadlines.changed() => continue,
 
             // The server-initiated close handshake did not complete
             // in time; tear the connection down.
-            _ = &mut close_grace, if server_closing => {
+            _ = async { sleep_until(deadline.expect("server close")).await }, if deadline.is_some() => {
                 log::warn!(
                     "Client {} did not complete close handshake after server close, aborting",
                     state.client_id
@@ -862,14 +878,15 @@ async fn ws_main_loop<HotswapWatcher>(
             // Branch is disabled if we already sent a close frame.
             res = &mut watch_hotswap, if !closed => {
                 if let Err(NoSuchModule) = res {
+                    if !state.begin_server_close() {
+                        continue;
+                    }
                     state.record_disconnect(ClientDisconnectCause::ModuleExited);
                     let close = CloseFrame {
                         code: CloseCode::Away,
                         reason: "module exited".into()
                     };
                     unordered_tx(close.into());
-                    server_closing = true;
-                    close_grace.as_mut().reset(Instant::now() + SERVER_CLOSE_GRACE);
                     continue;
                 }
                 watch_hotswap.set(hotswap());
@@ -971,7 +988,7 @@ async fn ws_recv_task<MessageHandler>(
             };
             // If the send task has exited, also exit this recv task.
             // No need to send the close handshake in that case; the client is already gone.
-            if unordered_tx.send(close.into()).is_err() {
+            if state.begin_server_close() && unordered_tx.send(close.into()).is_err() {
                 break;
             };
         }
@@ -1110,9 +1127,7 @@ fn ws_recv_queue(
 
     let mut tx = MeteredSender::with_gauge(tx, recv_queue_gauge.clone());
     let rx = MeteredReceiver::with_gauge(rx, recv_queue_gauge);
-    let rx = MeteredReceiverStream { inner: rx };
-
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         while let Some(item) = ws.next().await {
             if let Err(e) = tx.try_send(item) {
                 match e {
@@ -1129,7 +1144,7 @@ fn ws_recv_queue(
                         // - Then exit the loop, as we won't be processing any
                         //   more messages, and we don't expect a close response
                         //   to arrive from the client.
-                        if unordered_tx.send(CLOSE).is_err() {
+                        if state.begin_server_close() && unordered_tx.send(CLOSE).is_err() {
                             state.close();
                             break;
                         }
@@ -1165,13 +1180,21 @@ fn ws_recv_queue(
         }
     });
 
-    rx
+    MeteredReceiverStream { inner: rx, reader }
 }
 
 /// Turns a [`MeteredReceiver`] into a [`Stream`],
 /// like [`tokio_stream::wrappers::ReceiverStream`] does for [`mpsc::Receiver`].
 struct MeteredReceiverStream<T> {
     inner: MeteredReceiver<T>,
+    reader: JoinHandle<()>,
+}
+
+impl<T> Drop for MeteredReceiverStream<T> {
+    fn drop(&mut self) {
+        // A silent peer never wakes ws.next() to discover that the consumer is gone.
+        self.reader.abort();
+    }
 }
 
 impl<T> Stream for MeteredReceiverStream<T> {
@@ -2342,6 +2365,7 @@ mod tests {
         handler.map(drop).for_each(future::ready).await;
 
         assert!(state.closed());
+        assert!(state.server_deadline.borrow().is_none());
         assert!(state.reset_ponged());
         assert_eq!(metric.get(), 1);
         assert_disconnect_count_incremented(state.database, ClientDisconnectCause::ClientClose, before);
@@ -2696,6 +2720,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn module_exit_bounds_the_wait_for_an_unresponsive_peer() {
         let state = Arc::new(actor_state_with_disconnect_recorder(55, <_>::default()));
+        let (dropped, observed) = tokio::sync::oneshot::channel::<()>();
+        let input = stream::poll_fn(move |_| {
+            let _ = &dropped;
+            Poll::Pending
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let queue = ws_recv_queue(state.clone(), tx, IntGauge::new("queued", "messages").unwrap(), input);
+        let recv_task = tokio::spawn(async move { queue.for_each(|_| future::ready(())).await });
         let start = tokio::time::Instant::now();
         let mut closes = Vec::new();
         let frames = Mutex::new(&mut closes);
@@ -2703,7 +2735,7 @@ mod tests {
             state.clone(),
             || async { Err(NoSuchModule) },
             tokio::spawn(future::pending()),
-            tokio::spawn(future::pending()),
+            recv_task,
             |message| {
                 if let UnorderedWsMessage::Close(frame) = message {
                     frames.lock().unwrap().push(frame.reason.to_string());
@@ -2713,6 +2745,65 @@ mod tests {
         )
         .await;
         assert_eq!(closes, ["module exited"]);
+        assert!(timeout(SERVER_CLOSE_GRACE, observed).await.unwrap().is_err());
+        assert_eq!(start.elapsed(), SERVER_CLOSE_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_error_bounds_the_wait_for_a_silent_peer() {
+        let state = Arc::new(dummy_actor_state());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let input = stream::iter([Ok(WsMessage::text("invalid"))]).chain(stream::pending());
+        let recv = tokio::spawn(ws_recv_task(
+            state.clone(),
+            IntGauge::new("closed", "clients").unwrap(),
+            |_, _| future::ready(Err(MessageHandleError::UnsupportedVersion("test"))),
+            tx,
+            input,
+            WsVersion::V2,
+        ));
+        assert_server_deadline(state, recv, rx, CloseCode::Error).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_queue_bounds_the_wait_for_a_silent_peer() {
+        let state = Arc::new(dummy_actor_state_with_config(WebSocketOptions {
+            incoming_queue_length: 1.try_into().unwrap(),
+            ..<_>::default()
+        }));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let input =
+            stream::iter([Ok(WsMessage::text("first")), Ok(WsMessage::text("second"))]).chain(stream::pending());
+        let queue = ws_recv_queue(state.clone(), tx, IntGauge::new("queued", "messages").unwrap(), input);
+        let recv = tokio::spawn(async move {
+            let _queue = queue;
+            future::pending().await
+        });
+        assert_server_deadline(state, recv, rx, CloseCode::Again).await;
+    }
+
+    async fn assert_server_deadline(
+        state: Arc<ActorState>,
+        recv: JoinHandle<()>,
+        mut rx: mpsc::UnboundedReceiver<UnorderedWsMessage>,
+        code: CloseCode,
+    ) {
+        let start = Instant::now();
+        let sender = state.clone();
+        let send = tokio::spawn(async move {
+            let Some(UnorderedWsMessage::Close(frame)) = rx.recv().await else {
+                panic!("expected a server close");
+            };
+            assert_eq!(frame.code, code);
+            sleep(SERVER_CLOSE_GRACE / 2).await;
+            assert!(!sender.begin_server_close());
+            sender.close();
+            future::pending().await
+        });
+        ws_main_loop(state, future::pending, send, recv, |msg| {
+            assert!(!matches!(msg, UnorderedWsMessage::Close(_)))
+        })
+        .await;
         assert_eq!(start.elapsed(), SERVER_CLOSE_GRACE);
     }
 
