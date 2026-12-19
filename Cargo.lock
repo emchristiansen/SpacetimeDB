@@ -9293,6 +9293,7 @@ dependencies = [
  "spacetimedb-tiered-storage",
  "tempfile",
  "thiserror 1.0.69",
+ "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
  "toml 0.8.23",
