@@ -443,6 +443,53 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn both_engines_reuse_cached_code_after_retirement() -> anyhow::Result<()> {
+        // (module (func (export "answer") (result i32) i32.const 42))
+        const WASM: &[u8] = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x07\x0a\x01\x06answer\0\0\x0a\x06\x01\x04\0\x41\x2a\x0b";
+
+        fn compile_and_call(engine: &Engine) -> anyhow::Result<wasmtime::Module> {
+            let module = wasmtime::Module::new(engine, WASM)?;
+            let mut store = wasmtime::Store::new(engine, ());
+            store.set_fuel(1000)?;
+            store.set_epoch_deadline(u64::MAX / 2);
+            let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+            let answer = instance.get_typed_func::<(), i32>(&mut store, "answer")?;
+            assert_eq!(answer.call(&mut store, ())?, 42);
+            Ok(module)
+        }
+
+        // Separate directories force a cold miss in each lane even if their cache keys coincide.
+        let dir = tempfile::tempdir()?;
+        let cache = |lane: &str| {
+            let mut config = wasmtime::CacheConfig::new();
+            config.with_directory(dir.path().join(lane));
+            wasmtime::Cache::new(config)
+        };
+        let sync_cache = cache("sync")?;
+        let async_cache = cache("async")?;
+        let mut runtime = WasmtimeRuntime::new(None, WasmConfig::default());
+        runtime.sync_config.cache(Some(sync_cache.clone()));
+        runtime.async_config.cache(Some(async_cache.clone()));
+
+        for expected_hits in [0, 1] {
+            let engines = runtime.engines();
+            let prior = Arc::downgrade(&engines);
+            let sync_module = compile_and_call(&engines.sync_engine)?;
+            let async_module = compile_and_call(&engines.async_engine)?;
+            let main = WasmtimeModule::new(engines.sync_linker.instantiate_pre(&sync_module)?, engines.clone());
+            let procedures =
+                WasmtimeAsyncModule::new(engines.async_linker.instantiate_pre(&async_module)?, engines.clone());
+            for cache in [&sync_cache, &async_cache] {
+                assert_eq!(cache.cache_misses(), 1);
+                assert_eq!(cache.cache_hits(), expected_hits);
+            }
+            drop((sync_module, async_module, engines, main, procedures));
+            assert!(prior.upgrade().is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn engines_are_shared_until_the_last_module_is_released() {
         let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
         let engines = runtime.engines();
