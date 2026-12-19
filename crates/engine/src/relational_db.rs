@@ -1056,17 +1056,21 @@ impl RelationalDB {
             return Err(durability::DurabilityExited.into());
         };
 
-        let mut reducer = tx.ctx.reducer_context().cloned();
-        let mut submitted = Ok(());
-        let result = commit(tx, &mut |data| {
-            submitted = self.request_durability(reducer.take(), data);
-            // Mark the database closed before releasing the datastore write lock.
-            // An unexpected actor exit can reject an append after the in-memory merge.
-            if submitted.is_err() {
+        // Reserve the queue entry while rollback is still possible.
+        // Only merge can produce TxData, so fill the reservation under the write lock.
+        let mut append = match self.durability.as_ref().map(|log| log.reserve_tx()).transpose() {
+            Ok(append) => append,
+            Err(error) => {
                 closed.store(true, Ordering::Release);
+                let (_, metrics, reducer) = self.rollback_mut_tx(tx);
+                self.report_mut_tx_metrics(reducer, metrics, None);
+                return Err(error.into());
             }
+        };
+        let mut reducer = tx.ctx.reducer_context().cloned();
+        let result = commit(tx, &mut |data| {
+            self.request_durability(append.take(), reducer.take(), data);
         })?;
-        submitted?;
         Ok(result)
     }
 
@@ -1133,9 +1137,10 @@ impl RelationalDB {
 
     fn request_durability(
         &self,
+        append: Option<durability::ReservedAppend<'_, Txdata>>,
         reducer_context: Option<ReducerContext>,
         tx_data: &Arc<TxData>,
-    ) -> Result<(), durability::DurabilityExited> {
+    ) {
         // Count staged bytes from the moment they commit, since they start persisting only once the
         // durability reaches the transaction.
         if let Some(files) = &self.files
@@ -1143,10 +1148,9 @@ impl RelationalDB {
         {
             files.note_committed_staged(staged);
         }
-        if let Some(durability) = &self.durability {
-            request_durability(durability.as_ref(), reducer_context, tx_data)?;
+        if let Some(append) = append {
+            request_durability(append, reducer_context, tx_data);
         }
-        Ok(())
     }
 
     /// Decide based on the `committed_state.next_tx_offset`
@@ -2954,16 +2958,91 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_waits_for_admitted_commit() -> ResultTest<()> {
+        struct PausedAppend {
+            inner: Arc<Durability>,
+            entered: std::sync::mpsc::Sender<()>,
+            resume: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+            closing: AtomicBool,
+        }
+
+        impl durability::Durability for PausedAppend {
+            type TxData = Txdata;
+
+            fn reserve_tx(&self) -> Result<durability::ReservedAppend<'_, Txdata>, durability::DurabilityExited> {
+                let append = self.inner.reserve_tx()?;
+                Ok(Box::new(move |tx| {
+                    self.entered.send(()).unwrap();
+                    self.resume.lock().recv().unwrap();
+                    append(tx);
+                }))
+            }
+
+            fn durable_tx_offset(&self) -> DurableOffset {
+                self.inner.durable_tx_offset()
+            }
+
+            fn close(&self) -> durability::Close {
+                self.closing.store(true, Ordering::Release);
+                self.inner.close()
+            }
+        }
+
+        let mut stdb = TestDB::durable_without_snapshot_repo()?;
+        let (entered, paused) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let log = Arc::new(PausedAppend {
+            inner: stdb.durability.clone().unwrap(),
+            entered,
+            resume: parking_lot::Mutex::new(release),
+            closing: AtomicBool::new(false),
+        });
+        Arc::get_mut(&mut stdb.db).unwrap().durability = Some(log.clone());
+
+        let db = stdb.db.clone();
+        let writer = std::thread::spawn(move || {
+            let mut tx = begin_mut_tx(&db);
+            db.create_table(&mut tx, my_table(AlgebraicType::I32)).unwrap();
+            db.commit_tx(tx).unwrap().unwrap().0
+        });
+        paused.recv_timeout(Duration::from_secs(60))?;
+        stdb.runtime().unwrap().block_on(async {
+            let mut shutdown = std::pin::pin!(stdb.shutdown());
+            let pending = futures::poll!(&mut shutdown).is_pending();
+            let closing = log.closing.load(Ordering::Acquire);
+            resume.send(()).unwrap();
+            let offset = writer.join().unwrap();
+            assert!(pending);
+            assert!(!closing);
+            assert_eq!(shutdown.await, Some(offset));
+            assert!(log.closing.load(Ordering::Acquire));
+            assert_eq!(log.inner.durable_tx_offset().last_seen(), Some(offset));
+        });
+        Ok(())
+    }
+
+    #[test]
     fn late_commit_after_actor_exit() -> ResultTest<()> {
-        let stdb = TestDB::durable()?;
-        let mut tx = begin_mut_tx(&stdb);
-        stdb.create_table(&mut tx, my_table(AlgebraicType::I32))?;
-        // Close the actor independently of the database to exercise send failure.
-        let durability = stdb.durability.as_ref().unwrap();
-        stdb.runtime().unwrap().block_on(durability.close());
-        assert!(matches!(stdb.commit_tx(tx), Err(DBError::DurabilityGone(_))));
-        let tx = begin_mut_tx(&stdb);
-        assert!(matches!(stdb.commit_tx(tx), Err(DBError::DurabilityGone(_))));
+        for downgrade in [false, true] {
+            let stdb = TestDB::durable()?;
+            let mut tx = begin_mut_tx(&stdb);
+            stdb.create_table(&mut tx, my_table(AlgebraicType::I32))?;
+            // Close independently of shutdown to force rejection by the queue itself.
+            let durability = stdb.durability.as_ref().unwrap();
+            stdb.runtime().unwrap().block_on(durability.close());
+            if downgrade {
+                assert!(matches!(
+                    stdb.commit_tx_downgrade(tx, Workload::ForTests),
+                    Err(DBError::DurabilityGone(_))
+                ));
+            } else {
+                assert!(matches!(stdb.commit_tx(tx), Err(DBError::DurabilityGone(_))));
+            }
+            let table = stdb.with_read_only(Workload::ForTests, |read| stdb.table_id_from_name(read, "MyTable"))?;
+            assert_eq!(table, None);
+            let tx = begin_mut_tx(&stdb);
+            assert!(matches!(stdb.commit_tx(tx), Err(DBError::DurabilityGone(_))));
+        }
         Ok(())
     }
 

@@ -951,11 +951,11 @@ mod tests {
     impl spacetimedb_durability::Durability for PendingDurability {
         type TxData = crate::db::relational_db::Txdata;
 
-        fn append_tx(
+        fn reserve_tx(
             &self,
-            _: spacetimedb_durability::PreparedTx<Self::TxData>,
-        ) -> Result<(), spacetimedb_durability::DurabilityExited> {
-            Ok(())
+        ) -> Result<spacetimedb_durability::ReservedAppend<'_, Self::TxData>, spacetimedb_durability::DurabilityExited>
+        {
+            Ok(Box::new(drop))
         }
 
         fn durable_tx_offset(&self) -> spacetimedb_durability::DurableOffset {

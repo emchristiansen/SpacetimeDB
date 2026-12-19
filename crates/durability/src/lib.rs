@@ -114,12 +114,14 @@ where
 
 pub type PreparedTx<T> = Box<dyn IntoTransaction<T>>;
 
+/// Complete one admitted append, or drop it if the transaction rolls back or has no offset.
+pub type ReservedAppend<'a, T> = Box<dyn FnOnce(PreparedTx<T>) + 'a>;
+
 /// The durability API.
 ///
 /// NOTE: This is a preliminary definition, still under consideration.
 ///
-/// A durability implementation accepts a [Transaction] to be made durable via
-/// the [Durability::append_tx] method in a non-blocking fashion.
+/// Admission may wait for queue space, but never waits for the new transaction to become durable.
 ///
 /// Once a transaction becomes durable, the [DurableOffset] is updated.
 /// What durable means depends on the implementation, informally it can be
@@ -128,10 +130,14 @@ pub trait Durability: Send + Sync {
     /// The payload representing a single transaction.
     type TxData;
 
+    /// Admit a transaction before applying any irreversible changes.
+    /// Rejection is only possible here, while the caller can still roll back.
+    /// Admission orders transactions but does not guarantee persistence.
+    fn reserve_tx(&self) -> Result<ReservedAppend<'_, Self::TxData>, DurabilityExited>;
+
     /// Submit work that yields a [Transaction] to be made durable.
     ///
-    /// This method must never block, and accept new transactions even if they
-    /// cannot be made durable immediately.
+    /// This reserves a queue entry and immediately fills it.
     ///
     /// Returns [DurabilityExited] if the transaction could not be queued.
     //
@@ -144,7 +150,10 @@ pub trait Durability: Send + Sync {
     // (i.e. a torn write will corrupt all transactions contained in it), and it
     // is very unclear when it is both correct and beneficial to bundle more
     // than a single transaction into a commit.
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited>;
+    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited> {
+        self.reserve_tx()?(tx);
+        Ok(())
+    }
 
     /// Obtain a handle to the [DurableOffset].
     fn durable_tx_offset(&self) -> DurableOffset;

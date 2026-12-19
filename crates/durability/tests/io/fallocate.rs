@@ -99,6 +99,7 @@ async fn local_durability_rejects_append_after_segment_failure() -> anyhow::Resu
         // Ensure new segment is created.
         new_segment_rx.changed().await?;
         // Wait for fallocate to run (and fail).
+        // Eric, 2026-12-09: "if there are things that we want to time out, let's make the timeout at least 60 seconds".
         match timeout(Duration::from_secs(60), durable_offset.wait_for(256)).await {
             Ok(Err(_)) => {}
             Ok(Ok(offset)) => return Err(anyhow!("durability unexpectedly reached offset {offset}")),

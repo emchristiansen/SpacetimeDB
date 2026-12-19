@@ -15,7 +15,7 @@ mod testing {
     use futures::FutureExt as _;
     use tokio::sync::watch;
 
-    use crate::{Close, Durability, DurabilityExited, DurableOffset, PreparedTx, TxOffset};
+    use crate::{Close, Durability, DurabilityExited, DurableOffset, ReservedAppend, TxOffset};
 
     /// A [`Durability`] impl that sends all transactions into the void.
     ///
@@ -41,11 +41,11 @@ mod testing {
     impl<T: Send + Sync> Durability for NoDurability<T> {
         type TxData = T;
 
-        fn append_tx(&self, _: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited> {
+        fn reserve_tx(&self) -> Result<ReservedAppend<'_, Self::TxData>, DurabilityExited> {
             if self.closed.load(Ordering::Relaxed) {
                 return Err(DurabilityExited);
             }
-            Ok(())
+            Ok(Box::new(drop))
         }
 
         fn durable_tx_offset(&self) -> DurableOffset {

@@ -28,7 +28,7 @@ use spacetimedb_datastore::system_tables::{
     StFileStagedRow, StUploadFields, StUploadRow, TimestampViaI64, ST_FILE_DELETED_ID, ST_FILE_ID, ST_FILE_STAGED_ID,
     ST_UPLOAD_ID,
 };
-use spacetimedb_durability::{Close, DurabilityExited, DurableOffset, PreparedTx};
+use spacetimedb_durability::{Close, DurabilityExited, DurableOffset, ReservedAppend};
 pub use spacetimedb_file_store::{
     ByteStream, FileStore, LocalFileStore, NullFileStore, ReclaimStats, Spool, SpoolDir, Spooled, StoredObject,
 };
@@ -827,13 +827,16 @@ fn persist_inserted_files(files: &Arc<DatabaseFiles>, runtime: &Handle, txdata: 
 impl spacetimedb_durability::Durability for FilePersistingDurability {
     type TxData = Txdata;
 
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>) -> Result<(), DurabilityExited> {
+    fn reserve_tx(&self) -> Result<ReservedAppend<'_, Self::TxData>, DurabilityExited> {
+        let append = self.inner.reserve_tx()?;
         let files = self.files.clone();
         let runtime = self.runtime.clone();
-        self.inner.append_tx(Box::new(move || {
-            let tx = tx.into_transaction();
-            persist_inserted_files(&files, &runtime, &tx.txdata);
-            tx
+        Ok(Box::new(move |tx| {
+            append(Box::new(move || {
+                let tx = tx.into_transaction();
+                persist_inserted_files(&files, &runtime, &tx.txdata);
+                tx
+            }))
         }))
     }
 
@@ -1077,10 +1080,11 @@ mod tests {
     impl spacetimedb_durability::Durability for ManualDurability {
         type TxData = Txdata;
 
-        fn append_tx(&self, tx: PreparedTx<Txdata>) -> Result<(), DurabilityExited> {
-            // A real durability converts the payload before reporting it durable; do it right away.
-            tx.into_transaction();
-            Ok(())
+        fn reserve_tx(&self) -> Result<ReservedAppend<'_, Txdata>, DurabilityExited> {
+            Ok(Box::new(|tx| {
+                // A real durability converts the payload before reporting it durable; do it right away.
+                tx.into_transaction();
+            }))
         }
 
         fn durable_tx_offset(&self) -> DurableOffset {
@@ -1135,7 +1139,7 @@ mod tests {
     }
 
     /// A transaction that inserts `files`, staging the bytes of those in `staged`.
-    fn tx(offset: TxOffset, files: &[&[u8]], staged: &[&[u8]]) -> PreparedTx<Txdata> {
+    fn tx(offset: TxOffset, files: &[&[u8]], staged: &[&[u8]]) -> spacetimedb_durability::PreparedTx<Txdata> {
         let mut inserts = Vec::new();
         if !files.is_empty() {
             let rows: Vec<ProductValue> = files.iter().map(|f| file_row(f).into()).collect();
