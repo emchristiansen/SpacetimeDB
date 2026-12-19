@@ -22,10 +22,10 @@ use spacetimedb_fs_utils::lockfile::advisory::{LockError, LockedFile};
 use spacetimedb_paths::server::{CommitLogDir, ReplicaDir};
 use spacetimedb_runtime::{Handle, JoinHandle};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{instrument, Span};
 
-use crate::{Close, Durability, DurableOffset, History, PreparedTx, TxOffset};
+use crate::{Close, Durability, DurabilityExited, DurableOffset, History, PreparedTx, ReservedAppend, TxOffset};
 
 pub use spacetimedb_commitlog::repo::{OnNewSegmentFn, SizeOnDisk};
 
@@ -105,7 +105,7 @@ where
     ///
     /// The queue is bounded to
     /// `Options::QUEUE_CAPACITY_MULTIPLIER * Options::batch_capacity`.
-    queue: async_channel::Sender<PreparedTx<Txdata<T>>>,
+    queue: async_channel::Sender<oneshot::Receiver<PreparedTx<Txdata<T>>>>,
     /// How many transactions are pending durability, including items buffered
     /// in the queue and items currently being written by the actor.
     ///
@@ -266,9 +266,10 @@ where
     R: Repo + Send + Sync + 'static,
 {
     #[instrument(name = "durability::local::actor", skip_all)]
-    async fn run(self, transactions_rx: async_channel::Receiver<PreparedTx<Txdata<T>>>) {
+    async fn run(self, transactions_rx: async_channel::Receiver<oneshot::Receiver<PreparedTx<Txdata<T>>>>) {
         info!("starting durability actor");
 
+        let mut reservations = Vec::with_capacity(self.batch_capacity.get());
         let mut tx_buf = Vec::with_capacity(self.batch_capacity.get());
         // `flush_and_sync` when the loop exits without panicking,
         // or `flush_and_sync` inside the loop failed.
@@ -279,17 +280,23 @@ where
             // potentially requiring the `tx_buf` to allocate additional
             // capacity.
             // We'll reclaim capacity in excess of `self.batch_size` below.
-            let n = recv_many(&transactions_rx, &mut tx_buf, usize::MAX).await;
+            let n = recv_many(&transactions_rx, &mut reservations, usize::MAX).await;
             if n == 0 {
                 break;
             }
+            // A dropped reservation has no log entry and consumes no offset.
+            for reservation in reservations.drain(..) {
+                if let Ok(tx) = reservation.await {
+                    tx_buf.push(tx);
+                }
+            }
+            self.queue_depth.fetch_sub(n as u64, Relaxed);
+            reservations.shrink_to(self.batch_capacity.get());
             if tx_buf.is_empty() {
                 continue;
             }
 
             let clog = self.clog.clone();
-            let ready_len = tx_buf.len();
-            self.queue_depth.fetch_sub(ready_len as u64, Relaxed);
             let runtime = self.runtime.clone();
             tx_buf = runtime
                 .spawn_blocking(move || -> io::Result<Vec<PreparedTx<Txdata<T>>>> {
@@ -354,9 +361,16 @@ where
 {
     type TxData = Txdata<T>;
 
-    fn append_tx(&self, tx: PreparedTx<Self::TxData>) {
-        self.queue.send_blocking(tx).expect("local durability: actor vanished");
+    fn reserve_tx(&self) -> Result<ReservedAppend<'_, Self::TxData>, DurabilityExited> {
+        let (send, receive) = oneshot::channel();
+        self.queue.send_blocking(receive).map_err(|_| DurabilityExited)?;
         self.queue_depth.fetch_add(1, Relaxed);
+        Ok(Box::new(move |tx| {
+            // As with any admitted write, actor failure is signalled by the durable offset.
+            if send.send(tx).is_err() {
+                warn!("durability actor exited after admitting a transaction");
+            }
+        }))
     }
 
     fn durable_tx_offset(&self) -> DurableOffset {
