@@ -42,16 +42,21 @@ fn log_traceback(func_type: &str, func: &str, e: &anyhow::Error) {
 #[derive(Clone)]
 pub struct WasmtimeModule {
     module: InstancePre<WasmInstanceEnv>,
+    _engines: Arc<super::Engines>,
 }
 
 #[derive(Clone)]
 pub struct WasmtimeAsyncModule {
     module: InstancePre<WasmInstanceEnv>,
+    _engines: Arc<super::Engines>,
 }
 
 impl WasmtimeModule {
-    pub(super) fn new(module: InstancePre<WasmInstanceEnv>) -> Self {
-        WasmtimeModule { module }
+    pub(super) fn new(module: InstancePre<WasmInstanceEnv>, engines: Arc<super::Engines>) -> Self {
+        WasmtimeModule {
+            module,
+            _engines: engines,
+        }
     }
 
     pub const IMPLEMENTED_ABI: abi::VersionTuple = abi::VersionTuple::new(10, 7);
@@ -62,8 +67,11 @@ impl WasmtimeModule {
 }
 
 impl WasmtimeAsyncModule {
-    pub(super) fn new(module: InstancePre<WasmInstanceEnv>) -> Self {
-        WasmtimeAsyncModule { module }
+    pub(super) fn new(module: InstancePre<WasmInstanceEnv>, engines: Arc<super::Engines>) -> Self {
+        WasmtimeAsyncModule {
+            module,
+            _engines: engines,
+        }
     }
 
     pub(super) fn link_imports(linker: &mut Linker<WasmInstanceEnv>) -> anyhow::Result<()> {

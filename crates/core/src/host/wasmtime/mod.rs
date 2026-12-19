@@ -9,6 +9,7 @@ use crate::util::jobs::AllocatedJobCore;
 use anyhow::Context;
 use spacetimedb_paths::server::ServerDataDir;
 use std::borrow::Cow;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 pub(in crate::host) use wasm_instance_env::WasmMemoryBytesMetric;
 use wasmtime::{self, Engine, Linker, StoreContext, StoreContextMut};
@@ -20,11 +21,18 @@ mod wasm_instance_env;
 mod wasmtime_module;
 
 pub struct WasmtimeRuntime {
+    engines: parking_lot::Mutex<Weak<Engines>>,
+    runtime: tokio::runtime::Handle,
+    sync_config: wasmtime::Config,
+    async_config: wasmtime::Config,
+    config: WasmConfig,
+}
+
+struct Engines {
     sync_engine: Engine,
     sync_linker: Box<Linker<WasmInstanceEnv>>,
     async_engine: Engine,
     async_linker: Box<Linker<WasmInstanceEnv>>,
-    config: WasmConfig,
 }
 
 const EPOCH_TICK_LENGTH: Duration = Duration::from_millis(10);
@@ -48,13 +56,29 @@ pub(crate) fn epoch_ticker(mut on_tick: impl 'static + Send + FnMut() -> Option<
 }
 
 impl WasmtimeRuntime {
-    pub fn new(data_dir: Option<&ServerDataDir>, runtime_config: WasmConfig) -> Self {
-        let sync_config = wasmtime_config(data_dir, false);
-        let async_config = wasmtime_config(data_dir, true);
+    pub fn new(data_dir: Option<&ServerDataDir>, config: WasmConfig) -> Self {
+        Self {
+            engines: parking_lot::Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
+            sync_config: wasmtime_config(data_dir, false),
+            async_config: wasmtime_config(data_dir, true),
+            config,
+        }
+    }
 
-        let sync_engine = Engine::new(&sync_config).unwrap();
-        let async_engine = Engine::new(&async_config).unwrap();
+    // Cranelift keeps compilation scratch space in the engine after the module is gone.
+    // Share the linkers across overlapping launches, but let the last module release them.
+    // The configs retain the disk cache across idle periods.
+    fn engines(&self) -> Arc<Engines> {
+        let mut cached = self.engines.lock();
+        if let Some(engines) = cached.upgrade() {
+            return engines;
+        }
 
+        let sync_engine = Engine::new(&self.sync_config).unwrap();
+        let async_engine = Engine::new(&self.async_config).unwrap();
+        // Launches may run on a worker outside the runtime that owns the epoch ticker.
+        let _guard = self.runtime.enter();
         let weak_sync_engine = sync_engine.weak();
         let weak_async_engine = async_engine.weak();
         epoch_ticker(move || {
@@ -76,14 +100,14 @@ impl WasmtimeRuntime {
         let mut async_linker = Box::new(Linker::new(&async_engine));
         WasmtimeAsyncModule::link_imports(&mut async_linker).unwrap();
 
-        let config = runtime_config;
-        WasmtimeRuntime {
+        let engines = Arc::new(Engines {
             sync_engine,
             sync_linker,
             async_engine,
             async_linker,
-            config,
-        }
+        });
+        *cached = Arc::downgrade(&engines);
+        engines
     }
 }
 
@@ -153,7 +177,8 @@ impl WasmtimeRuntime {
         program_bytes: &[u8],
         core: AllocatedJobCore,
     ) -> anyhow::Result<super::module_host::ModuleWithInstance> {
-        let module = wasmtime::Module::new(&self.sync_engine, program_bytes)
+        let engines = self.engines();
+        let module = wasmtime::Module::new(&engines.sync_engine, program_bytes)
             .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
 
         let func_imports = module
@@ -163,19 +188,19 @@ impl WasmtimeRuntime {
 
         abi::verify_supported(WasmtimeModule::IMPLEMENTED_ABI, abi)?;
 
-        let module = self
+        let module = engines
             .sync_linker
             .instantiate_pre(&module)
             .map_err(|e| InitializationError::Instantiation(e.into()))?;
-        let procedure_module = wasmtime::Module::new(&self.async_engine, program_bytes)
+        let procedure_module = wasmtime::Module::new(&engines.async_engine, program_bytes)
             .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
-        let procedure_module = self
+        let procedure_module = engines
             .async_linker
             .instantiate_pre(&procedure_module)
             .map_err(|e| InitializationError::Instantiation(e.into()))?;
 
-        let module = WasmtimeModule::new(module);
-        let procedure_module = WasmtimeAsyncModule::new(procedure_module);
+        let module = WasmtimeModule::new(module, engines.clone());
+        let procedure_module = WasmtimeAsyncModule::new(procedure_module, engines);
         let thread_name = wasm_worker_thread_name(&mcc.replica_ctx.database_identity);
 
         let (module, init_inst) = WasmModuleHostActor::new(mcc, module)?;
@@ -410,5 +435,34 @@ impl<T> NullableMemOp<T> for Result<T, MemError> {
             Err(MemError::Null) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn engines_are_shared_until_the_last_module_is_released() {
+        let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
+        let engines = runtime.engines();
+        let prior = Arc::downgrade(&engines);
+        let empty = b"\0asm\x01\0\0\0";
+        let main = {
+            let module = wasmtime::Module::new(&engines.sync_engine, empty).unwrap();
+            WasmtimeModule::new(engines.sync_linker.instantiate_pre(&module).unwrap(), engines.clone())
+        };
+        let procedures = {
+            let module = wasmtime::Module::new(&engines.async_engine, empty).unwrap();
+            WasmtimeAsyncModule::new(engines.async_linker.instantiate_pre(&module).unwrap(), engines.clone())
+        };
+        drop(engines);
+        assert!(Arc::ptr_eq(&prior.upgrade().unwrap(), &runtime.engines()));
+        drop(main);
+        assert!(Arc::ptr_eq(&prior.upgrade().unwrap(), &runtime.engines()));
+        drop(procedures);
+        assert!(prior.upgrade().is_none());
+        let next = runtime.engines();
+        assert!(!prior.ptr_eq(&Arc::downgrade(&next)));
     }
 }
