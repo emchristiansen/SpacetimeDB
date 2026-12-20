@@ -842,21 +842,16 @@ impl HostController {
     /// and deregister it from the controller.
     #[tracing::instrument(level = "trace", skip_all)]
     pub async fn exit_module_host(&self, replica_id: u64, timeout: Duration) -> Result<(), anyhow::Error> {
-        let deadline = Instant::now() + timeout;
-        let shutdown = self.begin_host_retirement(replica_id, deadline).await?;
-        tokio::time::timeout_at(deadline, shutdown)
+        // Database deletion uses Duration::MAX because only its request has a deadline.
+        tokio::time::timeout(timeout, async { self.begin_host_retirement(replica_id).await.await })
             .await
             .with_context(|| format!("replica={replica_id} shutdown timed out after {timeout:?}"))??;
         Ok(())
     }
 
-    /// Wait for the transaction barrier, leaving the database drain running on timeout.
+    /// Wait for the transaction barrier, leaving shutdown running if the caller disconnects.
     /// A retired replica's files may be removed only after the returned task succeeds.
-    pub async fn begin_host_retirement(
-        &self,
-        replica_id: u64,
-        deadline: Instant,
-    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    pub async fn begin_host_retirement(&self, replica_id: u64) -> tokio::task::JoinHandle<()> {
         // To debug the potential deadlock issue reported in
         // https://github.com/clockworklabs/SpacetimeDBPrivate/issues/2337
         // we'll log a warning every 5s if we can't acquire an exclusive lock.
@@ -881,10 +876,8 @@ impl HostController {
         let shutdown = tokio::spawn(Self::shutdown_registered_host(hosts, replica_id, None, Some(draining)));
         // An absent host drops the sender without crossing a barrier.
         // Joining the task distinguishes that case from a panic or cancellation.
-        let _ = tokio::time::timeout_at(deadline, barrier)
-            .await
-            .with_context(|| format!("replica={replica_id} shutdown timed out waiting for transactions"))?;
-        Ok(shutdown)
+        let _ = barrier.await;
+        shutdown
     }
 
     async fn shutdown_registered_host(
