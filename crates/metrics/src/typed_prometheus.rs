@@ -11,6 +11,15 @@ macro_rules! metrics_group {
         }
         $($crate::metrics_group!(@maketype $vis $field $ty $(($($labels: $labelty),*))? $(($($bucket)*))?);)*
         impl $type_name {
+            /// Retire every series with this label, including all combinations of the other labels.
+            pub fn remove_matching(&self, label: &str, value: &str) {
+                $($(
+                    if [$(stringify!($labels)),*].contains(&label) {
+                        $crate::typed_prometheus::remove_matching(&self.$field.0, label, value);
+                    }
+                )?)*
+            }
+
             #[allow(clippy::new_without_default)]
             pub fn new() -> Self {
                 Self {
@@ -53,6 +62,26 @@ macro_rules! metrics_group {
     (@maketype $vis:vis $field:ident $ty:ident) => {};
 }
 pub use metrics_group;
+
+/// Prometheus requires the complete label set for removal, in declaration order when positional.
+/// Use names because the collected labels are sorted instead.
+#[doc(hidden)]
+pub fn remove_matching<T: MetricVecBuilder>(vector: &MetricVec<T>, label: &str, value: &str) {
+    use prometheus::core::Collector;
+    use std::collections::HashMap;
+
+    for family in vector.collect() {
+        for metric in family.get_metric() {
+            let pairs = metric.get_label();
+            if pairs.iter().any(|pair| pair.name() == label && pair.value() == value) {
+                let labels: HashMap<_, _> = pairs.iter().map(|pair| (pair.name(), pair.value())).collect();
+                // A concurrent cleanup may already have removed this series.
+                let _ = vector.remove(&labels);
+            }
+        }
+    }
+}
+
 #[doc(hidden)]
 pub use {itertools, paste::paste};
 

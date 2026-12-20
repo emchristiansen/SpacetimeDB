@@ -436,6 +436,19 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
             self.delete_replica(instance.id).await?;
         }
 
+        // Only permanent deletion retires counters and histograms.
+        // A reset can still resume the same database after its host stops.
+        let identity = database_identity.to_hex();
+        tokio::task::spawn_blocking(move || {
+            for label in ["db", "database_identity"] {
+                WORKER_METRICS.remove_matching(label, &identity);
+                ENGINE_METRICS.remove_matching(label, &identity);
+                DB_METRICS.remove_matching(label, &identity);
+                DATA_SIZE_METRICS.remove_matching(label, &identity);
+            }
+        })
+        .await?;
+
         Ok(())
     }
 
@@ -895,6 +908,56 @@ mod tests {
         );
         assert_eq!(fs::read(&dir)?, b"obstruction");
         assert!(saved.join("clog").is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_retires_only_the_deleted_databases_metric_series() -> Result<()> {
+        use prometheus::core::Collector;
+        use spacetimedb_client_api::ControlStateWriteAccess;
+
+        let tempdir = TempDir::new()?;
+        let (config, ca, data_dir) = test_config(&tempdir)?;
+        let env = StandaloneEnv::init(config, &ca, data_dir, JobCores::without_pinned_cores()).await?;
+        let deleted = Identity::from_byte_array([41; 32]);
+        let other = Identity::from_byte_array([42; 32]);
+        let database = Database {
+            id: 0,
+            database_identity: deleted,
+            owner_identity: Identity::ZERO,
+            host_type: HostType::Wasm,
+            initial_program: spacetimedb_lib::hash_bytes(b"module"),
+            bootstrap_generation: 0,
+        };
+        env.control_db
+            .upsert_database_with_environment(database, None, EnvironmentMap::default(), &[])?;
+
+        let durations = &WORKER_METRICS.reducer_plus_query_duration;
+        let counters = &DB_METRICS.reducer_wasmtime_fuel_used;
+        let queues = &WORKER_METRICS.instance_queue_length;
+        for db in [&deleted, &other] {
+            for reducer in ["first", "second"] {
+                durations.with_label_values(db, reducer).observe(0.5);
+                counters.with_label_values(db, reducer).inc();
+            }
+            queues.with_label_values(db).set(3);
+        }
+        let count = |collector: &dyn Collector, db: Identity| {
+            collector
+                .collect()
+                .iter()
+                .flat_map(|family| family.get_metric())
+                .filter(|metric| metric.get_label().iter().any(|pair| pair.value() == db.to_string()))
+                .count()
+        };
+        assert_eq!(count(durations, deleted), 2);
+        env.delete_database(&Identity::ZERO, &deleted).await?;
+        for collector in [durations as &dyn Collector, counters, queues] {
+            assert_eq!(count(collector, deleted), 0);
+        }
+        assert_eq!(count(durations, other), 2);
+        assert_eq!(count(counters, other), 2);
+        assert_eq!(queues.with_label_values(&other).get(), 3);
         Ok(())
     }
 
