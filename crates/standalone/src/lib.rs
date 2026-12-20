@@ -1,4 +1,5 @@
 mod control_db;
+mod database_lifecycle;
 pub mod subcommands;
 pub mod util;
 pub mod version;
@@ -77,6 +78,7 @@ pub struct StandaloneOptions {
 
 pub struct StandaloneEnv {
     control_db: ControlDb,
+    lifecycle: Arc<database_lifecycle::DatabaseLifecycle>,
     program_store: Arc<DiskStorage>,
     host_controller: HostController,
     client_actor_index: ClientActorIndex,
@@ -139,6 +141,7 @@ impl StandaloneEnv {
 
         Ok(Arc::new(Self {
             control_db,
+            lifecycle: Arc::default(),
             program_store,
             host_controller,
             client_actor_index,
@@ -320,6 +323,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         policy: MigrationPolicy,
         environment: EnvironmentUpdate,
     ) -> anyhow::Result<Option<UpdateDatabaseResult>> {
+        let _reservation = self.lifecycle.reserve(spec.database_identity).await;
         let existing_db = self.control_db.get_database_by_identity(&spec.database_identity)?;
 
         // standalone does not support replication.
@@ -352,6 +356,14 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                 let program_hash = self.program_store.put(&spec.program_bytes).await?;
 
                 debug_assert_eq!(_hash_for_assert, program_hash);
+
+                // A rejection can arrive while a retained name points at an absent database.
+                // Start a fresh set of rejection counters even if the periodic sweep hasn't run.
+                for cause in spacetimedb::worker_metrics::ClientRejectCause::ALL {
+                    let _ = WORKER_METRICS
+                        .ws_client_rejections
+                        .remove_label_values(&spec.database_identity, cause.as_str());
+                }
 
                 let (database, replica) =
                     self.control_db
@@ -421,6 +433,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
     }
 
     async fn delete_database(&self, caller_identity: &Identity, database_identity: &Identity) -> anyhow::Result<()> {
+        let reservation = self.lifecycle.reserve(*database_identity).await;
         let Some(database) = self.control_db.get_database_by_identity(database_identity)? else {
             return Ok(());
         };
@@ -428,28 +441,37 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
             database.owner_identity == *caller_identity,
             "database ownership changed before deletion"
         );
+        let replicas = self.control_db.get_replicas_by_database(database.id)?;
         if self.control_db.delete_database(database.id)?.is_none() {
             return Ok(());
         }
 
-        for instance in self.control_db.get_replicas_by_database(database.id)? {
-            self.delete_replica(instance.id).await?;
-        }
-
-        // Only permanent deletion retires counters and histograms.
-        // A reset can still resume the same database after its host stops.
-        let identity = database_identity.to_hex();
-        tokio::task::spawn_blocking(move || {
-            for label in ["db", "database_identity"] {
-                WORKER_METRICS.remove_matching(label, &identity);
-                ENGINE_METRICS.remove_matching(label, &identity);
-                DB_METRICS.remove_matching(label, &identity);
-                DATA_SIZE_METRICS.remove_matching(label, &identity);
+        // No cancellation point between unmapping and transferring the reservation.
+        // Only the request has a deadline: the old host may still be draining transactions.
+        let control_db = self.control_db.clone();
+        let controller = self.host_controller.clone();
+        let identity = *database_identity;
+        let retirement = tokio::spawn(async move {
+            for replica in replicas {
+                control_db.delete_replica(replica.id)?;
+                Self::retire_replica(&controller, replica.id, Duration::MAX).await?;
             }
-        })
-        .await?;
-
-        Ok(())
+            tokio::task::spawn_blocking(move || {
+                let _reservation = reservation;
+                let identity = identity.to_hex();
+                for label in ["db", "database_identity"] {
+                    WORKER_METRICS.remove_matching(label, &identity);
+                    ENGINE_METRICS.remove_matching(label, &identity);
+                    DB_METRICS.remove_matching(label, &identity);
+                    DATA_SIZE_METRICS.remove_matching(label, &identity);
+                }
+            })
+            .await?;
+            anyhow::Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(60), retirement)
+            .await
+            .context("database retirement still in progress")??
     }
 
     async fn reset_database(
@@ -458,6 +480,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         spec: DatabaseResetDef,
         environment: EnvironmentMap,
     ) -> anyhow::Result<()> {
+        let _reservation = self.lifecycle.reserve(spec.database_identity).await;
         let previous = self
             .control_db
             .get_database_by_identity(&spec.database_identity)?
@@ -566,6 +589,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         environment: EnvironmentUpdate,
         expected_module_hash: Hash,
     ) -> anyhow::Result<UpdateEnvironmentResult> {
+        let _reservation = self.lifecycle.reserve(*database_identity).await;
         let Some(database) = self.control_db.get_database_by_identity(database_identity)? else {
             anyhow::bail!("Database not found: {}", database_identity.to_abbreviated_hex());
         };
@@ -687,6 +711,52 @@ impl spacetimedb_client_api::Authorization for StandaloneEnv {
 }
 
 impl StandaloneEnv {
+    // WebSocket authorization and upgrades may finish after host shutdown.
+    // Revisit just the rejection vector, without retaining a tombstone per deleted database.
+    fn sweep_late_rejections(&self) -> anyhow::Result<()> {
+        use prometheus::core::Collector;
+
+        let rejections = &WORKER_METRICS.ws_client_rejections;
+        for family in rejections.collect() {
+            for metric in family.get_metric() {
+                let label = |name: &str| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .find(|pair| pair.name() == name)
+                        .map(|pair| pair.value())
+                        .with_context(|| format!("missing rejection label {name}"))
+                };
+                let identity = Identity::from_hex(label("database_identity")?)?;
+                // An active operation will either sweep on delete or be checked next time.
+                let Ok(_reservation) = self.lifecycle.try_reserve(identity) else {
+                    continue;
+                };
+                if self.control_db.get_database_by_identity(&identity)?.is_none() {
+                    // The deletion sweep may already have removed this sampled series.
+                    let _ = rejections.remove_label_values(&identity, label("cause")?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_rejection_sweep(self: &Arc<Self>) {
+        let env = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(env) = env.upgrade() else { break };
+                if let Err(err) = tokio::task::spawn_blocking(move || env.sweep_late_rejections())
+                    .await
+                    .expect("rejection sweep worker failed")
+                {
+                    log::error!("failed to sweep late WebSocket rejections: {err:#}");
+                }
+            }
+        });
+    }
+
     async fn insert_replica(&self, replica: Replica) -> Result<(), anyhow::Error> {
         let mut new_replica = replica.clone();
         let id = self.control_db.insert_replica(replica)?;
@@ -707,16 +777,17 @@ impl StandaloneEnv {
         // Once the nomination is gone, finish retirement even if the HTTP client disconnects.
         // Reset also stops a host, but its old replica is still authoritative until the swap commits.
         let controller = self.host_controller.clone();
-        tokio::spawn(async move {
-            controller.exit_module_host(replica_id, timeout).await?;
-            let dir = controller.data_dir.replica(replica_id);
-            match tokio::fs::remove_dir_all(&dir).await {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err).with_context(|| format!("removing retired replica {replica_id} at {dir:?}")),
-            }
-        })
-        .await?
+        tokio::spawn(async move { Self::retire_replica(&controller, replica_id, timeout).await }).await?
+    }
+
+    async fn retire_replica(controller: &HostController, replica_id: u64, timeout: Duration) -> anyhow::Result<()> {
+        controller.exit_module_host(replica_id, timeout).await?;
+        let dir = controller.data_dir.replica(replica_id);
+        match tokio::fs::remove_dir_all(&dir).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("removing retired replica {replica_id} at {dir:?}")),
+        }
     }
 
     async fn on_insert_replica(&self, instance: &Replica) -> Result<(), anyhow::Error> {
@@ -815,6 +886,13 @@ mod tests {
     }
 
     async fn live_replica(tempdir: &TempDir) -> Result<(Arc<StandaloneEnv>, ModuleHost, u64, ReplicaDir)> {
+        live_replica_for(tempdir, Identity::ZERO).await
+    }
+
+    async fn live_replica_for(
+        tempdir: &TempDir,
+        identity: Identity,
+    ) -> Result<(Arc<StandaloneEnv>, ModuleHost, u64, ReplicaDir)> {
         let (mut config, ca, data_dir) = test_config(tempdir)?;
         config.db_config.storage = Storage::Disk;
         let env = StandaloneEnv::init(config, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
@@ -831,7 +909,7 @@ mod tests {
         );
         let database = Database {
             id: 0,
-            database_identity: Identity::ZERO,
+            database_identity: identity,
             owner_identity: Identity::ZERO,
             host_type: HostType::Js,
             initial_program: env.program_store.put(program.as_bytes()).await?,
@@ -850,6 +928,117 @@ mod tests {
         let dir = data_dir.replica(replica.id);
         assert!(dir.commit_log().0.is_dir());
         Ok((env, host.module, replica.id, dir))
+    }
+
+    #[tokio::test]
+    async fn named_republication_waits_for_retirement_and_keeps_new_host_metrics() -> Result<()> {
+        use spacetimedb::worker_metrics::{record_client_rejection, ClientRejectCause};
+        use spacetimedb_client_api::{ControlStateWriteAccess, DatabaseDef};
+
+        let temp = TempDir::new()?;
+        let identity = Identity::from_byte_array([43; 32]);
+        let (env, host, _, _) = live_replica_for(&temp, identity).await?;
+        let name: DomainName = "retained-name".parse()?;
+        env.create_dns_record(&Identity::ZERO, &name, &identity).await?;
+        let db = host.relational_db();
+        let program = db.program()?.unwrap();
+        let tx = db.begin_tx(Workload::Internal);
+        let deleting = env.clone();
+        let delete = tokio::spawn(async move { deleting.delete_database(&Identity::ZERO, &identity).await });
+        host.exited().await;
+        assert!(env.control_db.get_database_by_identity(&identity)?.is_none());
+        let retained = env.lookup_database_identity(name.as_str()).await?.unwrap();
+        assert_eq!(retained, identity);
+        let publish = env.publish_database(
+            &Identity::ZERO,
+            DatabaseDef {
+                database_identity: retained,
+                program_bytes: program.bytes.into_vec().into(),
+                num_replicas: None,
+                host_type: HostType::Js,
+                parent: None,
+                organization: None,
+            },
+            MigrationPolicy::Compatible,
+            EnvironmentUpdate::default(),
+        );
+        tokio::pin!(publish);
+        tokio::select! {
+            biased;
+            result = &mut publish => panic!("published during shutdown: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(env.lifecycle.has_waiter(identity));
+        let _ = db.release_tx(tx);
+        delete.await??;
+        let cause = ClientRejectCause::AuthorizationFailed;
+        record_client_rejection(identity, cause);
+        assert!(publish.await?.is_none());
+        let rejections = &WORKER_METRICS.ws_client_rejections;
+        assert!(rejections.remove_label_values(&identity, cause.as_str()).is_err());
+        assert_eq!(
+            WORKER_METRICS
+                .module_host_init_attempts
+                .with_label_values(&identity)
+                .get(),
+            1
+        );
+        env.delete_database(&Identity::ZERO, &identity).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_delete_finishes_the_sweep_after_the_transaction_barrier() -> Result<()> {
+        use spacetimedb_client_api::ControlStateWriteAccess;
+
+        let temp = TempDir::new()?;
+        let identity = Identity::from_byte_array([44; 32]);
+        let (env, host, _, dir) = live_replica_for(&temp, identity).await?;
+        let attempts = &WORKER_METRICS.module_host_init_attempts;
+        assert_eq!(attempts.with_label_values(&identity).get(), 1);
+        let db = host.relational_db();
+        let tx = db.begin_tx(Workload::Internal);
+        let deleting = env.clone();
+        let request = tokio::spawn(async move { deleting.delete_database(&Identity::ZERO, &identity).await });
+        host.exited().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(env.lifecycle.try_reserve(identity).is_err());
+        assert_eq!(attempts.with_label_values(&identity).get(), 1);
+        assert!(dir.commit_log().0.is_dir());
+        let _ = db.release_tx(tx);
+        let _reservation = env.lifecycle.reserve(identity).await;
+        assert!(!dir.0.try_exists()?);
+        assert!(attempts.remove_label_values(&identity).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_authorization_rejection_is_removed_on_the_next_sweep() -> Result<()> {
+        use spacetimedb::worker_metrics::{record_client_rejection, ClientRejectCause};
+        use spacetimedb_client_api::ControlStateWriteAccess;
+
+        let temp = TempDir::new()?;
+        let identity = Identity::from_byte_array([45; 32]);
+        let (env, _host, _, _) = live_replica_for(&temp, identity).await?;
+        let cause = ClientRejectCause::AuthorizationFailed;
+        let rejections = &WORKER_METRICS.ws_client_rejections;
+        record_client_rejection(identity, cause);
+        assert_eq!(rejections.with_label_values(&identity, cause.as_str()).get(), 1);
+        env.sweep_late_rejections()?;
+        assert_eq!(rejections.with_label_values(&identity, cause.as_str()).get(), 1);
+        let (finish, ready) = tokio::sync::oneshot::channel();
+        let delayed = tokio::spawn(async move {
+            ready.await.unwrap();
+            record_client_rejection(identity, cause);
+        });
+        env.delete_database(&Identity::ZERO, &identity).await?;
+        finish.send(()).unwrap();
+        delayed.await?;
+        assert_eq!(rejections.with_label_values(&identity, cause.as_str()).get(), 1);
+        env.sweep_late_rejections()?;
+        assert!(rejections.remove_label_values(&identity, cause.as_str()).is_err());
+        Ok(())
     }
 
     #[tokio::test]
