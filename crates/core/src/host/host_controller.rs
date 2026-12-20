@@ -58,7 +58,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as AsyncRwLock};
+use tokio::sync::{oneshot, watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as AsyncRwLock};
 use tokio::time::error::Elapsed;
 use tokio::time::{interval_at, timeout, Instant};
 
@@ -842,6 +842,21 @@ impl HostController {
     /// and deregister it from the controller.
     #[tracing::instrument(level = "trace", skip_all)]
     pub async fn exit_module_host(&self, replica_id: u64, timeout: Duration) -> Result<(), anyhow::Error> {
+        let deadline = Instant::now() + timeout;
+        let shutdown = self.begin_host_retirement(replica_id, deadline).await?;
+        tokio::time::timeout_at(deadline, shutdown)
+            .await
+            .with_context(|| format!("replica={replica_id} shutdown timed out after {timeout:?}"))??;
+        Ok(())
+    }
+
+    /// Wait for the transaction barrier, leaving the database drain running on timeout.
+    /// A retired replica's files may be removed only after the returned task succeeds.
+    pub async fn begin_host_retirement(
+        &self,
+        replica_id: u64,
+        deadline: Instant,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         // To debug the potential deadlock issue reported in
         // https://github.com/clockworklabs/SpacetimeDBPrivate/issues/2337
         // we'll log a warning every 5s if we can't acquire an exclusive lock.
@@ -862,14 +877,22 @@ impl HostController {
         // The caller may time out or disconnect, but a second caller must still
         // wait for the transaction barrier and durability shutdown.
         let hosts = self.hosts.clone();
-        let shutdown = tokio::spawn(Self::shutdown_registered_host(hosts, replica_id, None));
-        tokio::time::timeout(timeout, shutdown)
+        let (draining, barrier) = oneshot::channel();
+        let shutdown = tokio::spawn(Self::shutdown_registered_host(hosts, replica_id, None, Some(draining)));
+        // An absent host drops the sender without crossing a barrier.
+        // Joining the task distinguishes that case from a panic or cancellation.
+        let _ = tokio::time::timeout_at(deadline, barrier)
             .await
-            .with_context(|| format!("replica={replica_id} shutdown timed out after {timeout:?}"))??;
-        Ok(())
+            .with_context(|| format!("replica={replica_id} shutdown timed out waiting for transactions"))?;
+        Ok(shutdown)
     }
 
-    async fn shutdown_registered_host(hosts: Hosts, replica_id: u64, panicked: Option<Arc<ModuleInfo>>) {
+    async fn shutdown_registered_host(
+        hosts: Hosts,
+        replica_id: u64,
+        panicked: Option<Arc<ModuleInfo>>,
+        draining: Option<oneshot::Sender<()>>,
+    ) {
         let Some(mut guard) = lock_registered_host(&hosts, replica_id, HostAccess::Retire).await else {
             return;
         };
@@ -905,6 +928,9 @@ impl HostController {
             let _ = db.rollback_mut_tx(db.begin_mut_tx(IsolationLevel::Serializable, Workload::Internal));
         })
         .await;
+        if let Some(draining) = draining {
+            let _ = draining.send(());
+        }
         module.relational_db().shutdown().await;
         info!("replica={replica_id} database={database_identity} module host exited");
     }
@@ -989,7 +1015,7 @@ impl HostController {
         let runtime = tokio::runtime::Handle::current();
         move |module| {
             if let Some(hosts) = hosts.upgrade() {
-                runtime.spawn(Self::shutdown_registered_host(hosts, replica_id, Some(module)));
+                runtime.spawn(Self::shutdown_registered_host(hosts, replica_id, Some(module), None));
             }
         }
     }
@@ -2011,7 +2037,7 @@ mod tests {
         assert!(registered.try_write().is_err());
 
         // DELETE revokes the nomination after the update checked it but before storage opens.
-        let mut delete = std::pin::pin!(HostController::shutdown_registered_host(hosts.clone(), id, None));
+        let mut delete = std::pin::pin!(HostController::shutdown_registered_host(hosts.clone(), id, None, None));
         assert!(futures::poll!(delete.as_mut()).is_pending());
         drop(updating);
         delete.await;
