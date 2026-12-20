@@ -34,6 +34,9 @@ pub mod util;
 /// confirmation before sending subscription updates and SQL results.
 pub const DEFAULT_CONFIRMED_READS: bool = true;
 
+/// A subscription can fail at most once, including during actor startup.
+pub type RejectionRecorder = Box<dyn FnOnce(spacetimedb::worker_metrics::ClientRejectCause) + Send>;
+
 /// Defines the state / environment of a SpacetimeDB node from the PoV of the
 /// client API.
 ///
@@ -54,6 +57,10 @@ pub trait NodeDelegate: Send + Sync {
 
     fn gather_metrics(&self) -> Vec<prometheus::proto::MetricFamily>;
     fn client_actor_index(&self) -> &ClientActorIndex;
+
+    fn rejection_recorder(&self, identity: Identity) -> RejectionRecorder {
+        Box::new(move |cause| spacetimedb::worker_metrics::record_client_rejection(identity, cause))
+    }
 
     type JwtAuthProviderT: auth::JwtAuthProvider;
     fn jwt_auth_provider(&self) -> &Self::JwtAuthProviderT;
@@ -540,6 +547,10 @@ impl<T: NodeDelegate + ?Sized> NodeDelegate for Arc<T> {
 
     fn client_actor_index(&self) -> &ClientActorIndex {
         (**self).client_actor_index()
+    }
+
+    fn rejection_recorder(&self, identity: Identity) -> RejectionRecorder {
+        (**self).rejection_recorder(identity)
     }
 
     fn jwt_auth_provider(&self) -> &Self::JwtAuthProviderT {
