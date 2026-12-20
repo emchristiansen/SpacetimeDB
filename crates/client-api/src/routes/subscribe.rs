@@ -35,9 +35,7 @@ use spacetimedb::host::module_host::ClientConnectedError;
 use spacetimedb::host::NoSuchModule;
 use spacetimedb::subscription::row_list_builder_pool::BsatnRowListBuilderPool;
 use spacetimedb::util::spawn_rayon;
-use spacetimedb::worker_metrics::{
-    record_client_rejection, ClientDisconnectCause, ClientDisconnectRecorder, ClientRejectCause, WORKER_METRICS,
-};
+use spacetimedb::worker_metrics::{ClientDisconnectCause, ClientDisconnectRecorder, ClientRejectCause, WORKER_METRICS};
 use spacetimedb::Identity;
 use spacetimedb_client_api_messages::websocket::common::SESSION_BUSY_CLOSE_CODE;
 use spacetimedb_client_api_messages::websocket::v1 as ws_v1;
@@ -181,10 +179,11 @@ where
     }
 
     let db_identity = name_or_identity.resolve(&ctx).await?;
+    let record_rejection = ctx.rejection_recorder(db_identity);
     let sql_auth = match ctx.authorize_sql(auth.claims.identity, db_identity).await {
         Ok(sql_auth) => sql_auth,
         Err(err) => {
-            record_client_rejection(db_identity, ClientRejectCause::AuthorizationFailed);
+            record_rejection(ClientRejectCause::AuthorizationFailed);
             return Err(err.into());
         }
     };
@@ -229,8 +228,8 @@ where
     let negotiated = match protocol {
         Some(protocol) => protocol,
         None => {
-            record_client_rejection(db_identity, ClientRejectCause::InvalidProtocol);
-            Err((StatusCode::BAD_REQUEST, "no valid protocol selected"))?
+            record_rejection(ClientRejectCause::InvalidProtocol);
+            return Err((StatusCode::BAD_REQUEST, "no valid protocol selected").into());
         }
     };
     let client_config = ClientConfig {
@@ -275,7 +274,7 @@ where
         let mut ws = match ws_upgrade.upgrade(ws_config).await {
             Ok(ws) => ws,
             Err(err) => {
-                record_client_rejection(db_identity, ClientRejectCause::WebsocketUpgradeError);
+                record_rejection(ClientRejectCause::WebsocketUpgradeError);
                 log::warn!("websocket: WebSocket init error: {err}");
                 return;
             }
@@ -344,7 +343,7 @@ where
                         ClientRejectCause::ClientConnectedError
                     }
                 };
-                record_client_rejection(db_identity, cause);
+                record_rejection(cause);
                 return;
             }
         };
@@ -368,6 +367,7 @@ where
             module_rx,
             actor,
             connected,
+            record_rejection,
         )
         .await;
 
@@ -2209,7 +2209,7 @@ mod tests {
 
         for cause in ClientRejectCause::ALL {
             let before = rejection_count(database, cause);
-            record_client_rejection(database, cause);
+            spacetimedb::worker_metrics::record_client_rejection(database, cause);
             assert_rejection_count_incremented(database, cause, before);
         }
     }

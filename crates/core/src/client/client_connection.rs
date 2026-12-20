@@ -13,9 +13,7 @@ use crate::error::DBError;
 use crate::host::module_host::{ClientConnectedError, ProcedureResultTarget};
 use crate::host::{FunctionArgs, ModuleHost, NoSuchModule, ReducerCallError};
 use crate::subscription::module_subscription_manager::BroadcastError;
-use crate::worker_metrics::{
-    record_client_rejection, ClientDisconnectCause, ClientDisconnectRecorder, ClientRejectCause, WORKER_METRICS,
-};
+use crate::worker_metrics::{ClientDisconnectCause, ClientDisconnectRecorder, ClientRejectCause, WORKER_METRICS};
 use bytes::Bytes;
 use bytestring::ByteString;
 use derive_more::From;
@@ -885,6 +883,7 @@ impl ClientConnection {
         mut module_rx: watch::Receiver<ModuleHost>,
         actor: impl FnOnce(ClientConnection, ClientConnectionReceiver) -> Fut,
         _proof_of_client_connected_call: Connected,
+        record_rejection: impl FnOnce(ClientRejectCause) + Send + 'static,
     ) -> ClientConnection
     where
         Fut: Future<Output = ()> + Send + 'static,
@@ -907,8 +906,9 @@ impl ClientConnection {
         let abort_handle = tokio::spawn(async move {
             let Ok(fut) = fut_rx.await else {
                 log::warn!("websocket connection aborted for client identity `{client_identity}` and database identity `{database_identity}` before actor startup");
-                record_client_rejection(database_identity, ClientRejectCause::ActorStartupFailure);
+                record_rejection(ClientRejectCause::ActorStartupFailure);
                 return };
+            drop(record_rejection);
 
             let _gauge_guard = module_info.metrics.connected_clients.inc_scope();
             module_info.metrics.ws_clients_spawned.inc();
