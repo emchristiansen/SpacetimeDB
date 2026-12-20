@@ -73,7 +73,8 @@ impl Lockfile {
 
     /// Release the lock, with the opportunity to handle the error from failing to delete the lockfile.
     ///
-    /// Dropping a [`Lockfile`] will release the lock, but will panic on failure rather than returning `Err`.
+    /// Dropping a [`Lockfile`] tolerates a missing lock file and panics on other errors.
+    /// Explicit release reports every error, including a missing file.
     pub fn release(self) -> Result<(), LockfileError> {
         // Don't run the destructor, which does the same thing, but panics on failure.
         let mut this = std::mem::ManuallyDrop::new(self);
@@ -86,7 +87,12 @@ impl Lockfile {
 
 impl Drop for Lockfile {
     fn drop(&mut self) {
-        Self::release_internal(&self.path).unwrap();
+        match Self::release_internal(&self.path) {
+            Ok(()) => {}
+            // Replica removal can already have removed the entire snapshot directory.
+            Err(LockfileError::Release { cause, .. }) if cause.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -283,6 +289,32 @@ mod tests {
     use tempdir::TempDir;
 
     use super::advisory::LockedFile;
+    use super::Lockfile;
+
+    #[test]
+    fn dropping_snapshot_lock_after_replica_removal() {
+        let root = TempDir::new("lockfile_test").unwrap();
+        let replica = root.path().join("replica");
+        let snapshot = replica.join("snapshots/00000000000000000001.snapshot");
+        let guard = Lockfile::for_file(&snapshot).unwrap();
+        assert!(Lockfile::lock_path(&snapshot).is_file());
+
+        fs::remove_dir_all(&replica).unwrap();
+        drop(guard);
+        assert!(!replica.try_exists().unwrap());
+    }
+
+    #[test]
+    fn explicit_release_reports_missing_lock() {
+        let root = TempDir::new("lockfile_test").unwrap();
+        let file = root.path().join("snapshot");
+        let guard = Lockfile::for_file(&file).unwrap();
+        fs::remove_file(Lockfile::lock_path(&file)).unwrap();
+        assert!(matches!(
+            guard.release(),
+            Err(super::LockfileError::Release { cause, .. }) if cause.kind() == ErrorKind::NotFound
+        ));
+    }
 
     #[test]
     fn lockedfile_can_create_a_file() {

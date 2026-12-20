@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use futures::future::{BoxFuture, FutureExt as _, Shared};
 use futures::{channel::mpsc, StreamExt as _};
 use log::{info, warn};
 use parking_lot::RwLock;
@@ -62,6 +63,7 @@ pub struct SnapshotWorker {
     snapshot_created: watch::Sender<Option<TxOffset>>,
     request_snapshot: mpsc::UnboundedSender<Request>,
     snapshot_repository: Arc<DynSnapshotRepo>,
+    local_completion: Option<Shared<BoxFuture<'static, ()>>>,
 }
 
 impl SnapshotWorker {
@@ -71,6 +73,39 @@ impl SnapshotWorker {
     /// [SnapshotDatabaseState]. This allows control code to [Self::subscribe]
     /// to future snapshots before handing off the worker to the database.
     pub fn new(snapshot_repository: Arc<DynSnapshotRepo>, compression: Compression, rt: Handle) -> Self {
+        Self::spawn(snapshot_repository, compression, rt).0
+    }
+
+    /// Local replicas own their worker.
+    /// Replicated databases reuse theirs across role changes.
+    pub(crate) fn new_local(repo: Arc<DynSnapshotRepo>, compression: Compression, rt: Handle) -> Self {
+        let (mut worker, task) = Self::spawn(repo, compression, rt);
+        worker.local_completion = Some(
+            async move {
+                if let Err(error) = task.await {
+                    warn!("Local snapshot worker exited abnormally: {error}");
+                }
+            }
+            .boxed()
+            .shared(),
+        );
+        worker
+    }
+
+    /// Closing the queue drains accepted requests, including sync and compression after capture.
+    /// Every shutdown caller waits for the same task even if an earlier caller was cancelled.
+    pub(crate) async fn shutdown_local(&self) {
+        if let Some(done) = &self.local_completion {
+            self.request_snapshot.close_channel();
+            done.clone().await;
+        }
+    }
+
+    fn spawn(
+        snapshot_repository: Arc<DynSnapshotRepo>,
+        compression: Compression,
+        rt: Handle,
+    ) -> (Self, spacetimedb_runtime::JoinHandle<()>) {
         let database = snapshot_repository.database_identity();
         let latest_snapshot = snapshot_repository.latest_snapshot().ok().flatten();
         let (snapshot_created, _) = watch::channel(latest_snapshot);
@@ -89,13 +124,15 @@ impl SnapshotWorker {
                 rt: rt.clone(),
             }),
         };
-        rt.spawn(actor.run());
+        let task = rt.spawn(actor.run());
 
-        Self {
+        let worker = Self {
             snapshot_created,
             request_snapshot: request_tx,
             snapshot_repository,
-        }
+            local_completion: None,
+        };
+        (worker, task)
     }
 
     /// Create a new [SnapshotWorker] on the current Tokio runtime.

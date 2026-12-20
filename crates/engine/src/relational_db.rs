@@ -475,6 +475,7 @@ impl RelationalDB {
     /// If the database is in-memory only, this does nothing.
     /// Otherwise, it instructs the durability layer to shut down
     /// and waits until all outstanding transactions are reported as durable.
+    /// Local snapshot work also finishes before the replica directory can be removed.
     ///
     /// A durable database rejects subsequent commits with [DBError::DurabilityGone].
     ///
@@ -490,7 +491,12 @@ impl RelationalDB {
             // An append may be waiting for space in the queue.
             // Leave the runtime free to drain it while we wait for the commit.
             self.commits_closed.write().await.store(true, Ordering::Release);
-            return durability.close().await;
+            let offset = durability.close().await;
+            // Log rotation can request a final snapshot while durability is closing.
+            if let Some(worker) = &self.snapshot_worker {
+                worker.shutdown_local().await;
+            }
+            return offset;
         }
 
         None
@@ -1070,6 +1076,8 @@ impl RelationalDB {
         let mut reducer = tx.ctx.reducer_context().cloned();
         let result = commit(tx, &mut |data| {
             self.request_durability(append.take(), reducer.take(), data);
+            // Submit before releasing the commit gate, so shutdown cannot close the queue first.
+            self.maybe_do_snapshot(data);
         })?;
         Ok(result)
     }
@@ -1088,7 +1096,6 @@ impl RelationalDB {
             return Ok(None);
         };
 
-        self.maybe_do_snapshot(&tx_data);
         self.observe_datastore_memory(datastore_memory_bytes);
 
         Ok(Some((tx_offset, tx_data, tx_metrics, reducer)))
@@ -1102,7 +1109,6 @@ impl RelationalDB {
             self.inner.commit_mut_tx_downgrade_and_then(tx, workload, submit)
         })?;
 
-        self.maybe_do_snapshot(&tx_data);
         self.observe_datastore_memory(datastore_memory_bytes);
 
         Ok((tx_data, tx_metrics, tx))
@@ -2482,7 +2488,7 @@ pub mod tests_utils {
             let snapshots = want_snapshot_repo
                 .then(|| {
                     open_snapshot_repo(root.snapshots(), db_identity, replica_id).map(|repo| {
-                        SnapshotWorker::new(repo, snapshot::Compression::Disabled, Handle::tokio(rt.clone()))
+                        SnapshotWorker::new_local(repo, snapshot::Compression::Disabled, Handle::tokio(rt.clone()))
                     })
                 })
                 .transpose()?;
@@ -2627,7 +2633,7 @@ pub mod tests_utils {
             let snapshots = want_snapshot_repo
                 .then(|| {
                     open_snapshot_repo(root.snapshots(), Identity::ZERO, 0).map(|repo| {
-                        SnapshotWorker::new(repo, snapshot::Compression::Disabled, Handle::tokio(rt.clone()))
+                        SnapshotWorker::new_local(repo, snapshot::Compression::Disabled, Handle::tokio(rt.clone()))
                     })
                 })
                 .transpose()?;
@@ -3035,6 +3041,26 @@ mod tests {
         stdb.create_table(&mut tx, my_table(AlgebraicType::I32))?;
         stdb.commit_tx(tx)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_waits_for_local_snapshot() -> ResultTest<()> {
+        use futures::FutureExt as _;
+
+        let db = TestDB::durable()?;
+        db.runtime().unwrap().block_on(async {
+            // Only snapshot work can keep shutdown pending once the log has drained.
+            let offset = db.durability.as_ref().unwrap().close().await;
+            {
+                let _state = db.inner.committed_state.write();
+                db.snapshot_worker.as_ref().unwrap().request_snapshot();
+                // Dropping a pending shutdown must not let another caller skip the join.
+                assert!(db.shutdown().now_or_never().is_none());
+                assert!(db.shutdown().now_or_never().is_none());
+            }
+            assert_eq!(db.shutdown().await, offset);
+        });
         Ok(())
     }
 
