@@ -36,7 +36,7 @@ use spacetimedb_datastore::db_metrics::DB_METRICS;
 use spacetimedb_datastore::traits::Program;
 use spacetimedb_lib::environment::{EnvironmentMap, EnvironmentUpdate};
 use spacetimedb_lib::Hash;
-use spacetimedb_paths::server::{ModuleLogsDir, PidFile, ServerDataDir};
+use spacetimedb_paths::server::{ModuleLogsDir, PidFile, ReplicaDir, ServerDataDir};
 use spacetimedb_paths::standalone::StandaloneDataDirExt;
 use spacetimedb_schema::auto_migrate::{MigrationPolicy, PrettyPrintStyle};
 use spacetimedb_table::page_pool::PagePool;
@@ -473,7 +473,8 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                 control_db.delete_replica(replica.id)?;
                 controller.exit_module_host(replica.id, Duration::MAX).await?;
                 // Once all hosts stop, even a partial directory removal must leave metrics retired.
-                removal = removal.and(Self::remove_replica_dir(&controller, replica.id).await);
+                removal = removal
+                    .and(Self::remove_retired_replica(replica.id, controller.data_dir.replica(replica.id)).await);
             }
             tokio::task::spawn_blocking(move || {
                 let _reservation = reservation;
@@ -750,16 +751,41 @@ impl StandaloneEnv {
         // Once the nomination is gone, finish retirement even if the HTTP client disconnects.
         // Reset also stops a host, but its old replica is still authoritative until the swap commits.
         let controller = self.host_controller.clone();
-        tokio::spawn(async move { Self::retire_replica(&controller, replica_id, timeout).await }).await?
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let shutdown = tokio::time::timeout_at(deadline, controller.begin_host_retirement(replica_id))
+                .await
+                .with_context(|| format!("replica={replica_id} shutdown timed out waiting for transactions"))?;
+            Self::finish_retirement(replica_id, controller.data_dir.replica(replica_id), shutdown, deadline).await
+        })
+        .await?
     }
 
-    async fn retire_replica(controller: &HostController, replica_id: u64, timeout: Duration) -> anyhow::Result<()> {
-        controller.exit_module_host(replica_id, timeout).await?;
-        Self::remove_replica_dir(controller, replica_id).await
+    async fn finish_retirement(
+        replica_id: u64,
+        dir: ReplicaDir,
+        mut shutdown: tokio::task::JoinHandle<()>,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        // After the transaction barrier, a slow snapshot can outlive the caller's deadline.
+        // Keep the original join handle so a failed shutdown never authorizes removal.
+        match tokio::time::timeout_at(deadline, &mut shutdown).await {
+            Ok(result) => result?,
+            Err(elapsed) => {
+                tokio::spawn(async move {
+                    if let Err(err) = shutdown.await {
+                        log::error!("replica={replica_id} shutdown failed: {err}");
+                    } else if let Err(err) = Self::remove_retired_replica(replica_id, dir).await {
+                        log::error!("{err:#}");
+                    }
+                });
+                return Err(elapsed).with_context(|| format!("replica={replica_id} shutdown timed out"));
+            }
+        }
+        Self::remove_retired_replica(replica_id, dir).await
     }
 
-    async fn remove_replica_dir(controller: &HostController, replica_id: u64) -> anyhow::Result<()> {
-        let dir = controller.data_dir.replica(replica_id);
+    async fn remove_retired_replica(replica_id: u64, dir: ReplicaDir) -> anyhow::Result<()> {
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -823,7 +849,6 @@ mod tests {
     use spacetimedb::db::Storage;
     use spacetimedb::host::module_host::ModuleHost;
     use spacetimedb_datastore::execution_context::Workload;
-    use spacetimedb_paths::server::ReplicaDir;
     use spacetimedb_paths::{cli::*, FromPathUnchecked};
     use std::fs;
     use tempfile::TempDir;
@@ -1056,6 +1081,41 @@ mod tests {
             .await?;
         assert!(!env.host_controller.managed_replicas().contains(&id));
         assert!(dir.commit_log().0.is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_finishes_after_slow_snapshot_drain() -> Result<()> {
+        use tokio::time::{timeout, Instant};
+
+        let temp = TempDir::new()?;
+        let (env, _host, id, dir) = live_replica(&temp).await?;
+        env.control_db.delete_replica(id)?;
+        let limit = Duration::from_secs(60);
+        let shutdown = timeout(limit, env.host_controller.begin_host_retirement(id)).await?;
+        // Model a snapshot that holds its lock past the deadline after the transaction barrier.
+        let lock = dir.0.join("snapshot.lock");
+        fs::write(&lock, b"pending")?;
+        let (release, drain) = tokio::sync::oneshot::channel();
+        let slow_shutdown = tokio::spawn(async move {
+            shutdown.await.unwrap();
+            drain.await.unwrap();
+            fs::remove_file(lock).unwrap();
+        });
+        // Test-only timeout exception to expire the caller while the drain is blocked.
+        let error = StandaloneEnv::finish_retirement(id, dir.clone(), slow_shutdown, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!(dir.commit_log().0.is_dir());
+        assert!(dir.0.join("snapshot.lock").is_file());
+        release.send(()).unwrap();
+        timeout(limit, async {
+            while dir.0.try_exists().unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
         Ok(())
     }
 

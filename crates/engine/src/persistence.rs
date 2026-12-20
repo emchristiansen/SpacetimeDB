@@ -286,7 +286,7 @@ impl PersistenceProvider for LocalPersistenceProvider {
             relational_db::open_snapshot_repo(snapshot_dir, database_identity, replica_id)
         })
         .await
-        .map(|repo| SnapshotWorker::new(repo, snapshot::Compression::Enabled, runtime.clone()))?;
+        .map(|repo| SnapshotWorker::new_local(repo, snapshot::Compression::Enabled, runtime.clone()))?;
         let (durability, disk_size) = relational_db::local_durability_with_options(
             replica_dir.clone(),
             runtime.clone(),
