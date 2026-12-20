@@ -4673,6 +4673,14 @@ mod tests {
         let table = db.create_table_for_test("T", &[("a", AlgebraicType::U8)], &[])?;
         let (client, _receiver) = client_connection(client_id_from_u8(1), db);
 
+        // Table creation queues a snapshot that needs the same write lock as the late transaction.
+        // Let it finish before holding that lock across shutdown, which now joins the snapshot worker.
+        let mut snapshots = db.subscribe_to_snapshots().unwrap();
+        runtime.block_on(tokio::time::timeout(
+            Duration::from_secs(60),
+            snapshots.wait_for(Option::is_some),
+        ))??;
+
         // A queued call can acquire the write lock after the host's final lock barrier.
         let mut tx = begin_mut_tx(db);
         insert(db, &mut tx, table, &product![1_u8])?;
