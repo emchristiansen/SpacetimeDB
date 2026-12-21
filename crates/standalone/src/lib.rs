@@ -77,6 +77,8 @@ pub struct StandaloneOptions {
 }
 
 pub struct StandaloneEnv {
+    #[cfg(test)]
+    reset_after_shutdown: std::sync::OnceLock<tokio::sync::Barrier>,
     control_db: ControlDb,
     lifecycle: Arc<database_lifecycle::DatabaseLifecycle>,
     rejection_gate: Arc<std::sync::RwLock<()>>,
@@ -116,6 +118,8 @@ impl StandaloneEnv {
                 .with_file_store_config(config.file_store),
         );
         let replicas = control_db.clone();
+        let lifecycle = Arc::new(database_lifecycle::DatabaseLifecycle::default());
+        let launches = lifecycle.clone();
         let host_controller = HostController::new(
             data_dir,
             config.db_config,
@@ -129,7 +133,10 @@ impl StandaloneEnv {
         )
         .with_standalone_metrics()
         .with_initial_environment_source(Arc::new(control_db.clone()))
-        .with_replica_check(move |id| Ok(replicas.get_replica_by_id(id)?.is_some()));
+        .with_replica_check(move |id| {
+            anyhow::ensure!(!launches.is_resetting(id), "replica {id} is being reset");
+            Ok(replicas.get_replica_by_id(id)?.is_some())
+        });
         let client_actor_index = ClientActorIndex::new();
         let jwt_keys = certs.get_or_create_keys()?;
 
@@ -142,8 +149,10 @@ impl StandaloneEnv {
         metrics_registry.register(Box::new(&*DATA_SIZE_METRICS)).unwrap();
 
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            reset_after_shutdown: Default::default(),
             control_db,
-            lifecycle: Arc::default(),
+            lifecycle,
             rejection_gate: Arc::default(),
             program_store,
             host_controller,
@@ -524,8 +533,16 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         let stored = self.program_store.put(&program.bytes).await?;
         anyhow::ensure!(stored == program.hash, "stored reset program changed");
         let previous_replicas = self.control_db.get_replicas_by_database(database.id)?;
+        // Launch checks run under the host write lock, so shutdown drains earlier launches.
+        // Reject later launches until the swap revokes the old IDs or reset aborts.
+        let blocked = self.lifecycle.block_launches(&previous_replicas);
         for replica in &previous_replicas {
             self.on_delete_replica(replica.id).await?;
+        }
+        #[cfg(test)]
+        if let Some(pause) = self.reset_after_shutdown.get() {
+            pause.wait().await;
+            pause.wait().await;
         }
         let (_, replica) = self.control_db.upsert_database_with_environment(
             database,
@@ -533,6 +550,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
             environment,
             &previous_replicas,
         )?;
+        drop(blocked);
         self.on_insert_replica(&replica).await?;
         Ok(())
     }
@@ -1178,7 +1196,13 @@ mod tests {
             }});"#
         );
 
-        for (id, delete) in [(48, true), (47, false)] {
+        enum Retirement {
+            Exit,
+            Delete,
+            ResetThenDelete,
+        }
+        use Retirement::*;
+        for (id, retirement) in [(48, Delete), (47, Exit), (49, ResetThenDelete)] {
             let identity = Identity::from_byte_array([id; 32]);
             env.publish_database(
                 &Identity::ZERO,
@@ -1223,12 +1247,36 @@ mod tests {
                 .any(|name| name == "spacetime_reducer_plus_query_duration_sec"));
             assert!(live.iter().any(|name| name == "spacetime_data_size_table_num_rows"));
 
-            if delete {
-                env.delete_database(&Identity::ZERO, &identity).await?;
-            } else {
-                env.host_controller
-                    .exit_module_host(leader.replica_id, Duration::MAX)
-                    .await?;
+            match retirement {
+                Exit => {
+                    env.host_controller
+                        .exit_module_host(leader.replica_id, Duration::MAX)
+                        .await?
+                }
+                Delete => env.delete_database(&Identity::ZERO, &identity).await?,
+                ResetThenDelete => {
+                    let pause = env.reset_after_shutdown.get_or_init(|| tokio::sync::Barrier::new(2));
+                    let reset = env.reset_database(
+                        &Identity::ZERO,
+                        DatabaseResetDef {
+                            database_identity: identity,
+                            program_bytes: None,
+                            num_replicas: None,
+                            host_type: None,
+                        },
+                        EnvironmentMap::default(),
+                    );
+                    let lookup = async {
+                        pause.wait().await;
+                        let result = env.leader(database.id).await;
+                        pause.wait().await;
+                        Ok(result)
+                    };
+                    let ((), lookup) = tokio::try_join!(reset, lookup)?;
+                    assert!(matches!(lookup, Err(GetLeaderHostError::LaunchError { .. })));
+                    assert_ne!(env.leader(database.id).await?.replica_id, leader.replica_id);
+                    env.delete_database(&Identity::ZERO, &identity).await?;
+                }
             }
             assert_eq!(series(), Vec::<String>::new());
             // A late instance prefetches zero-valued reducer handles.
