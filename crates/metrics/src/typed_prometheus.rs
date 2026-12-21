@@ -1,5 +1,42 @@
 use prometheus::core::{Metric, MetricVec, MetricVecBuilder};
 
+/// Only standalone opts into limiting series to the lifetime of a database host.
+/// Keys are the same identity strings used by Prometheus.
+pub type ActiveDatabases = std::sync::RwLock<std::collections::HashMap<String, usize>>;
+
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct DatabaseFilter(std::sync::OnceLock<(&'static ActiveDatabases, usize)>);
+
+impl DatabaseFilter {
+    pub fn enable(&self, active: &'static ActiveDatabases, names: &[&str]) {
+        if let Some(index) = names
+            .iter()
+            .position(|name| matches!(*name, "db" | "database_identity"))
+        {
+            self.0.get_or_init(|| (active, index));
+        }
+    }
+
+    pub fn lookup<T: MetricVecBuilder>(
+        &self,
+        vector: &MetricVec<T>,
+        labels: &[&str],
+        detached: impl FnOnce() -> MetricVec<T>,
+    ) -> T::M {
+        if let Some(&(active, index)) = self.0.get() {
+            // Keep the read lock through insertion so retirement cannot miss a racing lookup.
+            let active = active.read().unwrap();
+            if active.contains_key(labels[index]) {
+                return vector.with_label_values(labels);
+            }
+            drop(active);
+            return detached().with_label_values(labels);
+        }
+        vector.with_label_values(labels)
+    }
+}
+
 #[macro_export]
 macro_rules! metrics_group {
     ($(#[$attr:meta])* $type_vis:vis struct $type_name:ident {
@@ -11,6 +48,12 @@ macro_rules! metrics_group {
         }
         $($crate::metrics_group!(@maketype $vis $field $ty $(($($labels: $labelty),*))? $(($($bucket)*))?);)*
         impl $type_name {
+            pub fn restrict_to_databases(&self, active: &'static $crate::typed_prometheus::ActiveDatabases) {
+                $($(
+                    self.$field.1.enable(active, &[$(stringify!($labels)),*]);
+                )?)*
+            }
+
             /// Retire every series with this label, including all combinations of the other labels.
             pub fn remove_matching(&self, label: &str, value: &str) {
                 $($(
@@ -100,16 +143,18 @@ pub use make_collector;
 macro_rules! metrics_histogram_vec {
     ($vis:vis $name:ident: $vecty:ident($($labels:ident: $labelty:ty),+ $(,)?) ($($bucket:literal)*)) => {
         #[derive(Clone)]
-        $vis struct $name($vecty);
+        $vis struct $name($vecty, $crate::typed_prometheus::DatabaseFilter, prometheus::Opts);
         impl $name {
             pub fn with_opts(opts: prometheus::Opts) -> prometheus::Result<Self> {
-                let opts = prometheus::HistogramOpts::from(opts).buckets(vec![$(f64::from($bucket)),*]);
-                $vecty::new(opts.into(), &[$(stringify!($labels)),+]).map(Self)
+                let histogram = prometheus::HistogramOpts::from(opts.clone()).buckets(vec![$(f64::from($bucket)),*]);
+                $vecty::new(histogram, &[$(stringify!($labels)),+]).map(|v| Self(v, Default::default(), opts))
             }
 
             pub fn with_label_values(&self, $($labels: &$labelty),+) -> <$vecty as $crate::typed_prometheus::ExtractMetricVecT>::M {
                 use $crate::typed_prometheus::AsPrometheusLabel as _;
-                self.0.with_label_values(&[ $($labels.as_prometheus_str().as_ref()),+ ])
+                self.1.lookup(&self.0, &[$($labels.as_prometheus_str().as_ref()),+], || {
+                    Self::with_opts(self.2.clone()).unwrap().0
+                })
             }
 
             pub fn remove_label_values(&self, $($labels: &$labelty),+) -> prometheus::Result<()> {
@@ -135,15 +180,17 @@ pub use metrics_histogram_vec;
 macro_rules! metrics_vec {
     ($vis:vis $name:ident: $vecty:ident($($labels:ident: $labelty:ty),+ $(,)?)) => {
         #[derive(Clone)]
-        $vis struct $name($vecty);
+        $vis struct $name($vecty, $crate::typed_prometheus::DatabaseFilter, prometheus::Opts);
         impl $name {
             pub fn with_opts(opts: prometheus::Opts) -> prometheus::Result<Self> {
-                $vecty::new(opts.into(), &[$(stringify!($labels)),+]).map(Self)
+                $vecty::new(opts.clone().into(), &[$(stringify!($labels)),+]).map(|v| Self(v, Default::default(), opts))
             }
 
             pub fn with_label_values(&self, $($labels: &$labelty),+) -> <$vecty as $crate::typed_prometheus::ExtractMetricVecT>::M {
                 use $crate::typed_prometheus::AsPrometheusLabel as _;
-                self.0.with_label_values(&[ $($labels.as_prometheus_str().as_ref()),+ ])
+                self.1.lookup(&self.0, &[$($labels.as_prometheus_str().as_ref()),+], || {
+                    Self::with_opts(self.2.clone()).unwrap().0
+                })
             }
             pub fn remove_label_values(&self, $($labels: &$labelty),+) -> prometheus::Result<()> {
                 use $crate::typed_prometheus::AsPrometheusLabel as _;
