@@ -77,6 +77,8 @@ pub struct StandaloneOptions {
 }
 
 pub struct StandaloneEnv {
+    #[cfg(test)]
+    reset_after_shutdown: std::sync::OnceLock<tokio::sync::Barrier>,
     control_db: ControlDb,
     lifecycle: Arc<database_lifecycle::DatabaseLifecycle>,
     rejection_gate: Arc<std::sync::RwLock<()>>,
@@ -116,6 +118,8 @@ impl StandaloneEnv {
                 .with_file_store_config(config.file_store),
         );
         let replicas = control_db.clone();
+        let lifecycle = Arc::new(database_lifecycle::DatabaseLifecycle::default());
+        let launches = lifecycle.clone();
         let host_controller = HostController::new(
             data_dir,
             config.db_config,
@@ -127,8 +131,12 @@ impl StandaloneEnv {
             page_pool,
             db_cores,
         )
+        .with_standalone_metrics()
         .with_initial_environment_source(Arc::new(control_db.clone()))
-        .with_replica_check(move |id| Ok(replicas.get_replica_by_id(id)?.is_some()));
+        .with_replica_check(move |id| {
+            anyhow::ensure!(!launches.is_resetting(id), "replica {id} is being reset");
+            Ok(replicas.get_replica_by_id(id)?.is_some())
+        });
         let client_actor_index = ClientActorIndex::new();
         let jwt_keys = certs.get_or_create_keys()?;
 
@@ -141,8 +149,10 @@ impl StandaloneEnv {
         metrics_registry.register(Box::new(&*DATA_SIZE_METRICS)).unwrap();
 
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            reset_after_shutdown: Default::default(),
             control_db,
-            lifecycle: Arc::default(),
+            lifecycle,
             rejection_gate: Arc::default(),
             program_store,
             host_controller,
@@ -466,8 +476,8 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         // Only the request has a deadline: the old host may still be draining transactions.
         let control_db = self.control_db.clone();
         let controller = self.host_controller.clone();
-        let identity = *database_identity;
         let retirement = tokio::spawn(async move {
+            let _reservation = reservation;
             let mut removal = Ok(());
             for replica in replicas {
                 control_db.delete_replica(replica.id)?;
@@ -476,17 +486,6 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                 removal = removal
                     .and(Self::remove_retired_replica(replica.id, controller.data_dir.replica(replica.id)).await);
             }
-            tokio::task::spawn_blocking(move || {
-                let _reservation = reservation;
-                let identity = identity.to_hex();
-                for label in ["db", "database_identity"] {
-                    WORKER_METRICS.remove_matching(label, &identity);
-                    ENGINE_METRICS.remove_matching(label, &identity);
-                    DB_METRICS.remove_matching(label, &identity);
-                    DATA_SIZE_METRICS.remove_matching(label, &identity);
-                }
-            })
-            .await?;
             removal
         });
         tokio::time::timeout(Duration::from_secs(60), retirement)
@@ -534,8 +533,16 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         let stored = self.program_store.put(&program.bytes).await?;
         anyhow::ensure!(stored == program.hash, "stored reset program changed");
         let previous_replicas = self.control_db.get_replicas_by_database(database.id)?;
+        // Launch checks run under the host write lock, so shutdown drains earlier launches.
+        // Reject later launches until the swap revokes the old IDs or reset aborts.
+        let blocked = self.lifecycle.block_launches(&previous_replicas);
         for replica in &previous_replicas {
             self.on_delete_replica(replica.id).await?;
+        }
+        #[cfg(test)]
+        if let Some(pause) = self.reset_after_shutdown.get() {
+            pause.wait().await;
+            pause.wait().await;
         }
         let (_, replica) = self.control_db.upsert_database_with_environment(
             database,
@@ -543,6 +550,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
             environment,
             &previous_replicas,
         )?;
+        drop(blocked);
         self.on_insert_replica(&replica).await?;
         Ok(())
     }
@@ -1163,25 +1171,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exit_and_delete_retire_all_published_database_series() -> Result<()> {
+        use spacetimedb::host::FunctionArgs;
+        use spacetimedb_client_api::{ControlStateWriteAccess, DatabaseDef};
+        use spacetimedb_lib::{db::raw_def::v9::RawModuleDefV9Builder, AlgebraicType, RawModuleDef};
+
+        let temp = TempDir::new()?;
+        let (config, ca, data_dir) = test_config(&temp)?;
+        let env = StandaloneEnv::init(config, &ca, data_dir, JobCores::without_pinned_cores()).await?;
+        env.configure_idc(0)?;
+        let mut builder = RawModuleDefV9Builder::new();
+        builder
+            .build_table_with_new_type("items", [("id", AlgebraicType::U64)], true)
+            .finish();
+        for name in ["first", "second"] {
+            builder.add_reducer(name, spacetimedb_lib::ProductType::unit(), None);
+        }
+        let bytes = spacetimedb_lib::bsatn::to_vec(&RawModuleDef::V9(builder.finish()))?;
+        let program = format!(
+            r#"import {{ register_hooks }} from "spacetime:sys@1.0";
+            register_hooks({{
+                __call_reducer__() {{ return {{ tag: "ok", value: {{}} }}; }},
+                __describe_module__() {{ return new Uint8Array({bytes:?}); }}
+            }});"#
+        );
+
+        enum Retirement {
+            Exit,
+            Delete,
+            ResetThenDelete,
+        }
+        use Retirement::*;
+        for (id, retirement) in [(48, Delete), (47, Exit), (49, ResetThenDelete)] {
+            let identity = Identity::from_byte_array([id; 32]);
+            env.publish_database(
+                &Identity::ZERO,
+                DatabaseDef {
+                    database_identity: identity,
+                    program_bytes: program.clone().into_bytes().into(),
+                    num_replicas: None,
+                    host_type: HostType::Js,
+                    parent: None,
+                    organization: None,
+                },
+                MigrationPolicy::Compatible,
+                EnvironmentUpdate::default(),
+            )
+            .await?;
+            let database = env.control_db.get_database_by_identity(&identity)?.unwrap();
+            let leader = env.leader(database.id).await?;
+            let module = leader.module().await?;
+            for name in ["first", "second"] {
+                let result = module
+                    .call_reducer(Identity::ZERO, None, None, None, None, name, FunctionArgs::Nullary)
+                    .await?;
+                Result::from(result)?;
+            }
+            let key = identity.to_string();
+            let series = || {
+                env.gather_metrics()
+                    .into_iter()
+                    .filter_map(|family| {
+                        family
+                            .get_metric()
+                            .iter()
+                            .any(|metric| metric.get_label().iter().any(|label| label.value() == key))
+                            .then(|| family.name().to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            module.relational_db().update_data_size_metrics();
+            let live = series();
+            assert!(live
+                .iter()
+                .any(|name| name == "spacetime_reducer_plus_query_duration_sec"));
+            assert!(live.iter().any(|name| name == "spacetime_data_size_table_num_rows"));
+
+            match retirement {
+                Exit => {
+                    env.host_controller
+                        .exit_module_host(leader.replica_id, Duration::MAX)
+                        .await?
+                }
+                Delete => env.delete_database(&Identity::ZERO, &identity).await?,
+                ResetThenDelete => {
+                    let pause = env.reset_after_shutdown.get_or_init(|| tokio::sync::Barrier::new(2));
+                    let reset = env.reset_database(
+                        &Identity::ZERO,
+                        DatabaseResetDef {
+                            database_identity: identity,
+                            program_bytes: None,
+                            num_replicas: None,
+                            host_type: None,
+                        },
+                        EnvironmentMap::default(),
+                    );
+                    let lookup = async {
+                        pause.wait().await;
+                        let result = env.leader(database.id).await;
+                        pause.wait().await;
+                        Ok(result)
+                    };
+                    let ((), lookup) = tokio::try_join!(reset, lookup)?;
+                    assert!(matches!(lookup, Err(GetLeaderHostError::LaunchError { .. })));
+                    assert_ne!(env.leader(database.id).await?.replica_id, leader.replica_id);
+                    env.delete_database(&Identity::ZERO, &identity).await?;
+                }
+            }
+            assert_eq!(series(), Vec::<String>::new());
+            // A late instance prefetches zero-valued reducer handles.
+            for name in ["first", "second"] {
+                let _ = WORKER_METRICS
+                    .reducer_plus_query_duration
+                    .with_label_values(&identity, name);
+                let _ = DB_METRICS.reducer_wasmtime_fuel_used.with_label_values(&identity, name);
+            }
+            // A blocking reporter can outlive the task that submitted it.
+            module.relational_db().update_data_size_metrics();
+            assert_eq!(series(), Vec::<String>::new());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delete_retires_only_the_deleted_databases_metric_series() -> Result<()> {
         use prometheus::core::Collector;
         use spacetimedb_client_api::ControlStateWriteAccess;
 
         let tempdir = TempDir::new()?;
-        let (config, ca, data_dir) = test_config(&tempdir)?;
-        let env = StandaloneEnv::init(config, &ca, data_dir, JobCores::without_pinned_cores()).await?;
+        let second = TempDir::new()?;
         let deleted = Identity::from_byte_array([41; 32]);
         let other = Identity::from_byte_array([42; 32]);
-        let database = Database {
-            id: 0,
-            database_identity: deleted,
-            owner_identity: Identity::ZERO,
-            host_type: HostType::Wasm,
-            initial_program: spacetimedb_lib::hash_bytes(b"module"),
-            bootstrap_generation: 0,
-        };
-        env.control_db
-            .upsert_database_with_environment(database, None, EnvironmentMap::default(), &[])?;
+        let (env, _, _, _) = live_replica_for(&tempdir, deleted).await?;
+        let (other_env, _, _, _) = live_replica_for(&second, other).await?;
 
         let durations = &WORKER_METRICS.reducer_plus_query_duration;
         let counters = &DB_METRICS.reducer_wasmtime_fuel_used;
@@ -1209,6 +1331,7 @@ mod tests {
         assert_eq!(count(durations, other), 2);
         assert_eq!(count(counters, other), 2);
         assert_eq!(queues.with_label_values(&other).get(), 3);
+        other_env.delete_database(&Identity::ZERO, &other).await?;
         Ok(())
     }
 

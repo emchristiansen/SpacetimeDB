@@ -1,5 +1,6 @@
 use spacetimedb::identity::Identity;
-use std::collections::{hash_map::Entry, HashMap};
+use spacetimedb::messages::control_db::Replica;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{futures::OwnedNotified, Notify};
 
@@ -8,6 +9,21 @@ use tokio::sync::{futures::OwnedNotified, Notify};
 #[derive(Default)]
 pub(super) struct DatabaseLifecycle {
     active: Mutex<HashMap<Identity, Arc<Notify>>>,
+    resetting: Mutex<HashSet<u64>>,
+}
+
+pub(super) struct ResetGuard<'a> {
+    lifecycle: &'a DatabaseLifecycle,
+    replicas: &'a [Replica],
+}
+
+impl Drop for ResetGuard<'_> {
+    fn drop(&mut self) {
+        let mut resetting = self.lifecycle.resetting.lock().unwrap();
+        for replica in self.replicas {
+            resetting.remove(&replica.id);
+        }
+    }
 }
 
 pub(super) struct Reservation {
@@ -16,6 +32,19 @@ pub(super) struct Reservation {
 }
 
 impl DatabaseLifecycle {
+    pub(super) fn is_resetting(&self, replica_id: u64) -> bool {
+        self.resetting.lock().unwrap().contains(&replica_id)
+    }
+
+    pub(super) fn block_launches<'a>(&'a self, replicas: &'a [Replica]) -> ResetGuard<'a> {
+        let mut resetting = self.resetting.lock().unwrap();
+        resetting.extend(replicas.iter().map(|replica| replica.id));
+        ResetGuard {
+            lifecycle: self,
+            replicas,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn has_waiter(&self, identity: Identity) -> bool {
         // Each pending OwnedNotified holds a reference in addition to the map's.

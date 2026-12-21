@@ -45,6 +45,7 @@ use spacetimedb_datastore::execution_context::Workload;
 use spacetimedb_datastore::system_tables::ModuleKind;
 use spacetimedb_datastore::traits::{IsolationLevel, Program};
 use spacetimedb_durability::{self as durability};
+use spacetimedb_engine::metrics::ENGINE_METRICS;
 use spacetimedb_engine::persistence::Persistence;
 use spacetimedb_engine::relational_db::OwnerIdentity;
 use spacetimedb_lib::{identity::AuthCtx, AlgebraicValue, Identity, Timestamp};
@@ -240,6 +241,7 @@ pub struct HostController {
     /// The [`ProgramStorage`] to query when instantiating a module.
     program_storage: ProgramStorage,
     initial_environment_source: Option<Arc<dyn InitialEnvironmentSource>>,
+    standalone_metrics: bool,
     replica_exists: Option<Arc<dyn Fn(u64) -> anyhow::Result<bool> + Send + Sync>>,
     /// The [`EnergyMonitor`] used by this controller.
     energy_monitor: Arc<dyn EnergyMonitor>,
@@ -420,6 +422,7 @@ impl HostController {
             default_config,
             program_storage,
             initial_environment_source: None,
+            standalone_metrics: false,
             replica_exists: None,
             energy_monitor,
             memory_observer,
@@ -438,6 +441,16 @@ impl HostController {
     /// Install the initial environment source before this controller is shared.
     pub fn with_initial_environment_source(mut self, source: Arc<dyn InitialEnvironmentSource>) -> Self {
         self.initial_environment_source = Some(source);
+        self
+    }
+
+    /// In standalone the only replica owns the database's metric series.
+    pub fn with_standalone_metrics(mut self) -> Self {
+        WORKER_METRICS.restrict_to_databases(&ACTIVE_DATABASES);
+        ENGINE_METRICS.restrict_to_databases(&ACTIVE_DATABASES);
+        DB_METRICS.restrict_to_databases(&ACTIVE_DATABASES);
+        DATA_SIZE_METRICS.restrict_to_databases(&ACTIVE_DATABASES);
+        self.standalone_metrics = true;
         self
     }
 
@@ -901,7 +914,7 @@ impl HostController {
         }
         // Only this path removes registrations, always under the cell's write lock.
         defer! { hosts.lock().remove(&replica_id); }
-        let Some(host) = guard.take() else {
+        let Some(mut host) = guard.take() else {
             return;
         };
         let module = host.module.borrow().clone();
@@ -925,6 +938,10 @@ impl HostController {
             let _ = draining.send(());
         }
         module.relational_db().shutdown().await;
+        if let Some(metrics) = host.metrics.take() {
+            // Close admission and sweep before releasing the host cell for another launch.
+            asyncify(move || drop(metrics)).await;
+        }
         info!("replica={replica_id} database={database_identity} module host exited");
     }
 
@@ -1043,6 +1060,7 @@ impl HostController {
             bail!("replica {replica_id} was removed before launch");
         }
         let database_identity = database.database_identity;
+        let metrics = self.standalone_metrics.then(|| DatabaseMetrics::new(database_identity));
         record_module_host_init_attempt(database_identity);
 
         Host::try_init(self, database, replica_id)
@@ -1060,6 +1078,10 @@ impl HostController {
                     }
                 }
                 record_module_host_init_failure(database_identity, cause)
+            })
+            .map(|mut init| {
+                init.host.metrics = metrics;
+                init
             })
             .with_context(|| format!("failed to init replica {} for {}", replica_id, database_identity))
     }
@@ -1310,6 +1332,7 @@ async fn update_module(
 
 /// Encapsulates a database, associated module, and auxiliary state.
 struct Host {
+    metrics: Option<DatabaseMetrics>,
     /// The [`ModuleHost`], providing the callable reducer API.
     ///
     /// Modules may be updated via [`Host::update_module`].
@@ -1633,6 +1656,7 @@ impl Host {
 
         Ok(HostInit {
             host: Host {
+                metrics: None,
                 module,
                 replica_ctx,
                 scheduler,
@@ -1959,6 +1983,39 @@ pub async fn extract_schema(program_bytes: Box<[u8]>, host_type: HostType) -> an
         host_type,
     )
     .await
+}
+
+static ACTIVE_DATABASES: std::sync::LazyLock<spacetimedb_metrics::typed_prometheus::ActiveDatabases> =
+    std::sync::LazyLock::new(Default::default);
+
+struct DatabaseMetrics(String);
+
+impl DatabaseMetrics {
+    fn new(identity: Identity) -> Self {
+        let key = identity.to_string();
+        *ACTIVE_DATABASES.write().unwrap().entry(key.clone()).or_default() += 1;
+        Self(key)
+    }
+}
+
+impl Drop for DatabaseMetrics {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_DATABASES.write().unwrap();
+        let count = active.get_mut(&self.0).unwrap();
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        active.remove(&self.0);
+        drop(active);
+
+        for label in ["db", "database_identity"] {
+            WORKER_METRICS.remove_matching(label, &self.0);
+            ENGINE_METRICS.remove_matching(label, &self.0);
+            DB_METRICS.remove_matching(label, &self.0);
+            DATA_SIZE_METRICS.remove_matching(label, &self.0);
+        }
+    }
 }
 
 /// Removes metrics associated with a database.
