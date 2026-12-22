@@ -1229,8 +1229,7 @@ thread_local! {
     static ALGEBRAIC_TYPE_WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 impl_serialize!([] AlgebraicTypeViaBytes, (self, ser) => {
-    ALGEBRAIC_TYPE_WRITE_BUF.with_borrow_mut(|buf| {
-        buf.clear();
+    with_system_scratch(&ALGEBRAIC_TYPE_WRITE_BUF, |buf| {
         self.0.encode(buf);
         buf[..].serialize(ser)
     })
@@ -2075,9 +2074,21 @@ thread_local! {
 
 /// Provides access to a buffer to which bytes can be written.
 pub(crate) fn with_sys_table_buf<R>(run: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    READ_BUF.with_borrow_mut(|buf| {
+    with_system_scratch(&READ_BUF, run)
+}
+
+/// Reuse page-sized scratch without pinning an entire module or expanded schema on a worker.
+pub(crate) fn with_system_scratch<R>(
+    key: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
+    run: impl FnOnce(&mut Vec<u8>) -> R,
+) -> R {
+    key.with_borrow_mut(|buf| {
         buf.clear();
-        run(buf)
+        let result = run(buf);
+        if buf.capacity() > spacetimedb_table::indexes::PAGE_DATA_SIZE {
+            *buf = Vec::new();
+        }
+        result
     })
 }
 
@@ -2101,6 +2112,22 @@ fn to_product_value<T: Serialize>(value: &T) -> ProductValue {
 mod tests {
     use super::*;
     use spacetimedb_data_structures::map::HashSet;
+
+    #[test]
+    fn system_scratch_reuses_small_buffers_and_releases_large_rows_even_on_error() {
+        thread_local! {
+            static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        with_system_scratch(&SCRATCH, |buf| buf.push(1));
+        let result = with_system_scratch(&SCRATCH, |buf| {
+            assert!(buf.is_empty());
+            assert!(buf.capacity() > 0);
+            buf.resize(spacetimedb_table::indexes::PAGE_DATA_SIZE + 1, 1);
+            Err::<(), _>(buf.len())
+        });
+        assert_eq!(result, Err(spacetimedb_table::indexes::PAGE_DATA_SIZE + 1));
+        SCRATCH.with_borrow(|buf| assert_eq!(buf.capacity(), 0));
+    }
 
     #[test]
     fn test_index_ids_are_unique() {
