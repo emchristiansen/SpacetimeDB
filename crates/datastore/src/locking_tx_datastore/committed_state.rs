@@ -993,7 +993,7 @@ impl CommittedState {
             ColumnAlterAccessorName(table_id, col_id, old_alias) => {
                 let table = self.tables.get_mut(&table_id)?;
                 table.with_mut_schema(|s| {
-                    if let Some(col) = s.columns.iter_mut().find(|x| x.col_pos == col_id) {
+                    if let Some(col) = s.columns_mut().iter_mut().find(|x| x.col_pos == col_id) {
                         col.alias = old_alias;
                     }
                 });

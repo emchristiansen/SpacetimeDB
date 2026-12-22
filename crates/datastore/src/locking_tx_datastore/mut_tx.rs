@@ -10,7 +10,9 @@ use super::{
     tx_state::{IndexIdMap, PendingSchemaChange, TxState, TxTableForInsertion},
     SharedWriteGuard,
 };
-use crate::system_tables::{StTableCachePolicyFields, StTableCachePolicyRow, ST_TABLE_CACHE_POLICY_ID};
+use crate::system_tables::{
+    StModuleRow, StTableCachePolicyFields, StTableCachePolicyRow, ST_MODULE_ID, ST_TABLE_CACHE_POLICY_ID,
+};
 use crate::traits::TxOffset;
 use crate::{
     error::ViewError,
@@ -2048,7 +2050,7 @@ impl MutTxId {
         // Update in-memory schema
         let ((tx_table, ..), (commit_table, ..)) = self.get_or_create_insert_table_mut(table_id)?;
         tx_table.with_mut_schema_and_clone(commit_table, |s| {
-            if let Some(col) = s.columns.iter_mut().find(|c| c.col_pos == col_id) {
+            if let Some(col) = s.columns_mut().iter_mut().find(|c| c.col_pos == col_id) {
                 col.alias = Some(new_alias);
             }
         });
@@ -2219,7 +2221,7 @@ impl MutTxId {
 
         // Update existing (dropped) table schema with provided columns, reset Ids.
         let mut updated_table_schema = original_table_schema;
-        updated_table_schema.columns = column_schemas;
+        updated_table_schema.columns = Arc::new(column_schemas);
         updated_table_schema.reset();
         let new_table_id = self.create_table_and_update_seq(updated_table_schema, seq_values)?;
 
@@ -2706,7 +2708,7 @@ fn get_next_sequence_value(
     //   has ID 0, and would otherwise trigger autoinc.
     with_sys_table_buf(|buf| {
         to_writer(buf, &seq_row).unwrap();
-        insert::<false>(tx_state, committed_state, ST_SEQUENCE_ID, buf)
+        insert::<false>(tx_state, committed_state, InsertRow::Bsatn(ST_SEQUENCE_ID, buf))
     })?;
 
     Ok(value)
@@ -3998,6 +4000,16 @@ impl MutTxId {
         Ok(Some((pointer, totals)))
     }
 
+    /// Install an owned program without a module-sized BSATN buffer and decoded copy.
+    pub fn insert_module(&mut self, module: StModuleRow) -> Result<()> {
+        insert::<true>(
+            &mut self.tx_state,
+            &mut self.committed_state_write_lock,
+            InsertRow::Module(module),
+        )
+        .map(drop)
+    }
+
     pub fn insert_via_serialize_bsatn<'a, T: Serialize>(
         &'a mut self,
         table_id: TableId,
@@ -4340,11 +4352,29 @@ impl MutTxId {
         table_id: TableId,
         row: &[u8],
     ) -> Result<(ColList, RowRefInsertion<'_>, InsertFlags)> {
-        insert::<GENERATE>(&mut self.tx_state, &mut self.committed_state_write_lock, table_id, row)
+        insert::<GENERATE>(
+            &mut self.tx_state,
+            &mut self.committed_state_write_lock,
+            InsertRow::Bsatn(table_id, row),
+        )
     }
 }
 
-/// Insert a row, encoded in BSATN, into a table.
+enum InsertRow<'a> {
+    Bsatn(TableId, &'a [u8]),
+    Module(StModuleRow),
+}
+
+impl InsertRow<'_> {
+    fn table_id(&self) -> TableId {
+        match self {
+            Self::Bsatn(id, _) => *id,
+            Self::Module(_) => ST_MODULE_ID,
+        }
+    }
+}
+
+/// Insert an encoded row or an owned module into its table.
 ///
 /// Zero placeholders, i.e., sequence triggers,
 /// in auto-inc columns in the new row will be replaced with generated values
@@ -4352,7 +4382,7 @@ impl MutTxId {
 /// This method is called with `GENERATE` false when updating the `st_sequence` system table.
 ///
 /// Requires:
-/// - `table_id` must refer to a valid table for the database at `database_identity`.
+/// - The input must identify a valid table for this database.
 /// - `row` must be a valid row for the table at `table_id`.
 ///
 /// Returns:
@@ -4364,8 +4394,7 @@ impl MutTxId {
 fn insert_physically_maybe_generate<'a, const GENERATE: bool>(
     tx_state: &'a mut TxState,
     committed_state: &'a mut CommittedState,
-    table_id: TableId,
-    row: &[u8],
+    row: InsertRow<'_>,
 ) -> Result<(
     PinnedRow,
     ColList,
@@ -4373,6 +4402,7 @@ fn insert_physically_maybe_generate<'a, const GENERATE: bool>(
     TxTableForInsertion<'a>,
     CommitTableForInsertion<'a>,
 )> {
+    let table_id = row.table_id();
     // Get the insert table, so we can write the row into it.
     let (tx_table, tx_blob_store, _) = {
         let (commit_table, ..) = committed_state.get_table_and_blob_store(table_id)?;
@@ -4380,7 +4410,10 @@ fn insert_physically_maybe_generate<'a, const GENERATE: bool>(
     };
 
     // 1. Insert the physical row.
-    let (tx_row_ref, blob_bytes) = tx_table.insert_physically_bsatn(tx_blob_store, row)?;
+    let (tx_row_ref, blob_bytes) = match row {
+        InsertRow::Bsatn(_, bytes) => tx_table.insert_physically_bsatn(tx_blob_store, bytes)?,
+        InsertRow::Module(module) => tx_table.insert_physically_pv(tx_blob_store, &module.into(), None)?,
+    };
     let tx_pinned_row = tx_row_ref.into_pinned_row();
     // 2. Optionally: Detect, generate, write sequence values.
     let (tx_parts, gen_cols) = if GENERATE {
@@ -4418,7 +4451,7 @@ fn insert_physically_maybe_generate<'a, const GENERATE: bool>(
     Ok((tx_pinned_row, gen_cols, blob_bytes, tx_parts, commit_parts))
 }
 
-/// Insert a row, encoded in BSATN, into a table.
+/// Insert an encoded row or an owned module into its table.
 ///
 /// Zero placeholders, i.e., sequence triggers,
 /// in auto-inc columns in the new row will be replaced with generated values
@@ -4426,18 +4459,17 @@ fn insert_physically_maybe_generate<'a, const GENERATE: bool>(
 /// This method is called with `GENERATE` false when updating the `st_sequence` system table.
 ///
 /// Requires:
-/// - `table_id` must refer to a valid table for the database at `database_identity`.
+/// - The input must identify a valid table for this database.
 /// - `row` must be a valid row for the table at `table_id`.
 ///
 /// Returns:
 /// - a list of columns which have been replaced with generated values.
 /// - a ref to the inserted row.
 /// - any insert flags.
-pub(super) fn insert<'a, const GENERATE: bool>(
+fn insert<'a, const GENERATE: bool>(
     tx_state: &'a mut TxState,
     committed_state: &'a mut CommittedState,
-    table_id: TableId,
-    row: &[u8],
+    row: InsertRow<'_>,
 ) -> Result<(ColList, RowRefInsertion<'a>, InsertFlags)> {
     let (
         tx_pinned_row,
@@ -4445,7 +4477,7 @@ pub(super) fn insert<'a, const GENERATE: bool>(
         blob_bytes,
         (tx_table, tx_blob_store, delete_table),
         (commit_table, commit_blob_store, _),
-    ) = insert_physically_maybe_generate::<GENERATE>(tx_state, committed_state, table_id, row)?;
+    ) = insert_physically_maybe_generate::<GENERATE>(tx_state, committed_state, row)?;
 
     let insert_flags = InsertFlags {
         is_scheduler_table: tx_table.is_scheduler(),
@@ -4612,8 +4644,7 @@ impl MutTxId {
         ) = insert_physically_maybe_generate::<true>(
             &mut self.tx_state,
             &mut self.committed_state_write_lock,
-            table_id,
-            row,
+            InsertRow::Bsatn(table_id, row),
         )?;
 
         let update_flags = UpdateFlags {
@@ -5102,6 +5133,33 @@ mod tests {
     const ALICE: Identity = Identity::from_byte_array([1; 32]);
     const BOB: Identity = Identity::from_byte_array([2; 32]);
     const CAROL: Identity = Identity::from_byte_array([3; 32]);
+
+    #[test]
+    fn module_insertion_preserves_program_bytes_and_metadata_across_commit() -> ResultTest<()> {
+        use crate::system_tables::ModuleKind;
+        use spacetimedb_sats::hash::hash_bytes;
+
+        let datastore = Locking::bootstrap(Identity::ZERO, TieredStorageConfig::new_for_test())?;
+        let mut tx = begin_mut_tx(&datastore);
+        let bytes = vec![42; spacetimedb_table::indexes::PAGE_DATA_SIZE + 1].into_boxed_slice();
+        let row = StModuleRow {
+            database_identity: ALICE.into(),
+            owner_identity: BOB.into(),
+            program_kind: ModuleKind::JS,
+            program_hash: hash_bytes(&bytes),
+            program_bytes: bytes,
+            module_version: "1".into(),
+        };
+        let expected = spacetimedb_sats::bsatn::to_vec(&row)?;
+        let value = ProductValue::from(row.clone());
+        assert_eq!(spacetimedb_sats::bsatn::to_vec(&value)?, expected);
+        tx.insert_module(row.clone())?;
+        commit(&datastore, tx)?;
+        let tx = begin_mut_tx(&datastore);
+        let stored = tx.iter(ST_MODULE_ID)?.next().unwrap()?;
+        assert_eq!(StModuleRow::try_from(stored)?, row);
+        Ok(())
+    }
 
     // These tests exercise lifecycle bookkeeping, which does not require a view schema.
     fn anonymous_args() -> ViewInstanceArgs {

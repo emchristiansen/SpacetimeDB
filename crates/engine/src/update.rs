@@ -1779,8 +1779,8 @@ mod test {
         let view = module_def.view("my_view").unwrap();
         let mut schema = TableSchema::from_view_def_for_datastore(module_def, view);
 
-        schema.columns.remove(0);
-        for (pos, col) in schema.columns.iter_mut().enumerate() {
+        schema.columns_mut().remove(0);
+        for (pos, col) in schema.columns_mut().iter_mut().enumerate() {
             col.col_pos = pos.into();
         }
         schema.indexes.clear();
