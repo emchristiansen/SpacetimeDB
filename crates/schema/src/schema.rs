@@ -220,7 +220,8 @@ pub struct TableSchema {
     pub outbox: Option<OutboxSchema>,
 
     /// Cache for `row_type_for_table` in the data store.
-    pub row_type: ProductType,
+    /// Metadata edits do not change the row type, which may contain deeply expanded types.
+    pub row_type: Arc<ProductType>,
 }
 
 /// Converts a list of columns to a table's row type.
@@ -248,7 +249,7 @@ impl TableSchema {
         outbox: Option<OutboxSchema>,
     ) -> Self {
         Self {
-            row_type: columns_to_row_type(&columns),
+            row_type: Arc::new(columns_to_row_type(&columns)),
             table_id,
             table_name,
             view_info,
@@ -346,7 +347,7 @@ impl TableSchema {
         self.constraints
             .iter_mut()
             .for_each(|i| i.constraint_id = ConstraintId::SENTINEL);
-        self.row_type = columns_to_row_type(&self.columns);
+        self.row_type = Arc::new(columns_to_row_type(&self.columns));
     }
 
     /// Convert a table schema into a list of columns.
@@ -536,7 +537,7 @@ impl TableSchema {
 
     /// Utility to avoid cloning in `row_type_for_table`
     pub fn into_row_type(self) -> ProductType {
-        self.row_type
+        Arc::unwrap_or_clone(self.row_type)
     }
 
     /// Iterate over the constraints on sets of columns on this table.
@@ -727,10 +728,12 @@ impl TableSchema {
         }
         let root = NamespacePath::root();
         let table_def: &TableDef = module_def.expect_lookup((&root, &local_name));
-        self.row_type = module_def.typespace()[table_def.product_type_ref]
-            .as_product()
-            .unwrap()
-            .clone();
+        self.row_type = Arc::new(
+            module_def.typespace()[table_def.product_type_ref]
+                .as_product()
+                .unwrap()
+                .clone(),
+        );
     }
 
     /// Normalize a `TableSchema`.
@@ -1147,7 +1150,7 @@ impl Schema for TableSchema {
 
 impl From<&TableSchema> for ProductType {
     fn from(value: &TableSchema) -> Self {
-        value.row_type.clone()
+        value.get_row_type().clone()
     }
 }
 
@@ -1710,6 +1713,21 @@ mod tests {
                 module: sub.finish(),
             }]));
         root.try_into().expect("should be a valid module definition")
+    }
+
+    #[test]
+    fn metadata_edits_share_the_row_type_until_columns_are_rebuilt() {
+        let def = module_with_table();
+        let table = def.tables().next().unwrap();
+        let original = TableSchema::from_module_def(&def, table, (), TableId::SENTINEL);
+        let mut revised = original.clone();
+        revised.update_table_id(TableId(42));
+        assert!(Arc::ptr_eq(&original.row_type, &revised.row_type));
+        revised.columns_mut()[0].col_type = AlgebraicType::String;
+        revised.reset();
+        assert_ne!(original.get_row_type(), revised.get_row_type());
+        assert_eq!(original.get_row_type(), &columns_to_row_type(original.columns()));
+        assert_eq!(revised.get_row_type(), &columns_to_row_type(revised.columns()));
     }
 
     #[test]
