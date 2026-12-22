@@ -7,8 +7,11 @@ use crate::error::NodesError;
 use crate::module_host_context::ModuleCreationContext;
 use crate::util::jobs::AllocatedJobCore;
 use anyhow::Context;
+use once_cell::sync::OnceCell;
 use spacetimedb_paths::server::ServerDataDir;
+use spacetimedb_sats::hash::Hash;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 pub(in crate::host) use wasm_instance_env::WasmMemoryBytesMetric;
@@ -20,7 +23,10 @@ mod pooling_stack_creator;
 mod wasm_instance_env;
 mod wasmtime_module;
 
+type Compilation = OnceCell<(WasmtimeModule, WasmtimeAsyncModule)>;
+
 pub struct WasmtimeRuntime {
+    compiling: parking_lot::Mutex<HashMap<Hash, Weak<Compilation>>>,
     engines: parking_lot::Mutex<Weak<Engines>>,
     runtime: tokio::runtime::Handle,
     sync_config: wasmtime::Config,
@@ -58,6 +64,7 @@ pub(crate) fn epoch_ticker(mut on_tick: impl 'static + Send + FnMut() -> Option<
 impl WasmtimeRuntime {
     pub fn new(data_dir: Option<&ServerDataDir>, config: WasmConfig) -> Self {
         Self {
+            compiling: Default::default(),
             engines: parking_lot::Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
             sync_config: wasmtime_config(data_dir, false),
@@ -171,12 +178,20 @@ fn wasm_worker_thread_name(database_identity: &spacetimedb_lib::Identity) -> Str
 }
 
 impl WasmtimeRuntime {
-    pub fn make_actor(
-        &self,
-        mcc: ModuleCreationContext,
-        program_bytes: &[u8],
-        core: AllocatedJobCore,
-    ) -> anyhow::Result<super::module_host::ModuleWithInstance> {
+    // A cold disk cache lets every simultaneous publisher compile the same program.
+    // Only overlapping launches share prelinked code, never stores or database state.
+    fn compilation(&self, hash: Hash) -> Arc<Compilation> {
+        let mut compiling = self.compiling.lock();
+        if let Some(existing) = compiling.get(&hash).and_then(Weak::upgrade) {
+            return existing;
+        }
+        compiling.retain(|_, entry| entry.strong_count() != 0);
+        let pending = Arc::new(Compilation::new());
+        compiling.insert(hash, Arc::downgrade(&pending));
+        pending
+    }
+
+    fn compile(&self, program_bytes: &[u8]) -> anyhow::Result<(WasmtimeModule, WasmtimeAsyncModule)> {
         let engines = self.engines();
         let module = wasmtime::Module::new(&engines.sync_engine, program_bytes)
             .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
@@ -201,6 +216,18 @@ impl WasmtimeRuntime {
 
         let module = WasmtimeModule::new(module, engines.clone());
         let procedure_module = WasmtimeAsyncModule::new(procedure_module, engines);
+        Ok((module, procedure_module))
+    }
+
+    pub fn make_actor(
+        &self,
+        mcc: ModuleCreationContext,
+        program_bytes: &[u8],
+        core: AllocatedJobCore,
+    ) -> anyhow::Result<super::module_host::ModuleWithInstance> {
+        // Release the map lock before compilation so unrelated programs can compile in parallel.
+        let pending = self.compilation(mcc.program_hash);
+        let (module, procedure_module) = pending.get_or_try_init(|| self.compile(program_bytes))?.clone();
         let thread_name = wasm_worker_thread_name(&mcc.replica_ctx.database_identity);
 
         let (module, init_inst) = WasmModuleHostActor::new(mcc, module)?;
@@ -441,6 +468,26 @@ impl<T> NullableMemOp<T> for Result<T, MemError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_launches_share_compilation_until_the_last_launch_finishes() -> anyhow::Result<()> {
+        // (module (import "spacetime_10.1" "bytes_source_remaining_length" (func (param i32 i32) (result i32))))
+        let wasm = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\
+                     \x02\x30\x01\x0espacetime_10.1\x1dbytes_source_remaining_length\0\0";
+        let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
+        let hash = spacetimedb_sats::hash::hash_bytes(wasm);
+        let first = runtime.compilation(hash);
+        let second = runtime.compilation(hash);
+        let other = runtime.compilation(spacetimedb_sats::hash::hash_bytes(b"other"));
+        assert!(!Arc::ptr_eq(&first, &other));
+        first.get_or_try_init(|| runtime.compile(wasm))?;
+        drop(first);
+        second.get_or_init(|| panic!("compiled the same program twice"));
+        drop(second);
+        assert!(runtime.compilation(hash).get().is_none());
+        assert!(runtime.engines.lock().upgrade().is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn both_engines_reuse_cached_code_after_retirement() -> anyhow::Result<()> {
