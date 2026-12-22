@@ -4006,8 +4006,7 @@ impl MutTxId {
         thread_local! {
             static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
-        BUF.with_borrow_mut(|buf| {
-            buf.clear();
+        crate::system_tables::with_system_scratch(&BUF, |buf| {
             to_writer(buf, row).unwrap();
             self.insert::<true>(table_id, buf)
         })

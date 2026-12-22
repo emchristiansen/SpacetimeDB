@@ -170,7 +170,14 @@ impl<W: io::Write> Writer<W> {
         self.bytes_written += commit_len;
         self.commit.min_tx_offset += self.commit.n as u64;
         self.commit.n = 0;
-        self.commit.records.clear();
+        // Offset zero bootstraps system tables and offset one installs the module.
+        // They can reach the writer together or in separate commits.
+        // Release that one-off allocation only after the writer has consumed all records.
+        if tx_range_start <= 1 && self.commit.records.capacity() > Options::DEFAULT_WRITE_BUFFER_SIZE {
+            self.commit.records = Vec::new();
+        } else {
+            self.commit.records.clear();
+        }
 
         Ok(Some(Committed {
             tx_range: tx_range_start..self.commit.min_tx_offset,
@@ -941,6 +948,30 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(txs, commits.into_iter().flatten().map(Into::into).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn large_initial_commit_releases_scratch_and_preserves_the_next_commit() {
+        let repo = repo::Memory::unlimited();
+        let mut writer = repo::create_segment_writer(&repo, Options::default(), Commit::DEFAULT_EPOCH, 0).unwrap();
+        writer.commit([(0, [0; 32])]).unwrap();
+        let rows = 1..=u64::try_from(Options::DEFAULT_WRITE_BUFFER_SIZE / 32).unwrap() + 1;
+        let next = rows.end() + 1;
+        writer.commit(rows.map(|offset| (offset, [1; 32]))).unwrap();
+        assert_eq!(writer.commit.records.capacity(), 0);
+        writer.commit([(next, [2; 32])]).unwrap();
+        assert!(writer.commit.records.capacity() >= 32);
+        writer.flush().unwrap();
+
+        let reader = repo::open_segment_reader(&repo, DEFAULT_LOG_FORMAT_VERSION, 0).unwrap();
+        let mut commits = reader.commits();
+        assert_eq!(commits.next().unwrap().unwrap().records, [0; 32]);
+        assert_eq!(
+            commits.next().unwrap().unwrap().records,
+            [1; 32].repeat((next - 1).try_into().unwrap())
+        );
+        assert_eq!(commits.next().unwrap().unwrap().records, [2; 32]);
+        assert!(commits.next().is_none());
     }
 
     #[test]
