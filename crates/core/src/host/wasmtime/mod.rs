@@ -25,24 +25,34 @@ mod wasmtime_module;
 
 type Prelinked = wasmtime::InstancePre<WasmInstanceEnv>;
 
+type Programs = parking_lot::Mutex<HashMap<Hash, Weak<Compilation>>>;
+
 struct Compilation {
+    hash: Hash,
+    programs: Weak<Programs>,
     engines: Arc<Engines>,
     modules: OnceCell<(Prelinked, Prelinked)>,
 }
 
-impl Compilation {
-    fn new(engines: Arc<Engines>) -> Arc<Self> {
-        Arc::new(Self {
-            engines,
-            modules: OnceCell::new(),
-        })
+impl Drop for Compilation {
+    fn drop(&mut self) {
+        if let Some(programs) = self.programs.upgrade() {
+            let mut programs = programs.lock();
+            // A new launch can replace the expired weak reference before this destructor gets the lock.
+            if programs
+                .get(&self.hash)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+            {
+                programs.remove(&self.hash);
+            }
+        }
     }
 }
 
 pub struct WasmtimeRuntime {
     #[cfg(test)]
     compilation_count: std::sync::atomic::AtomicUsize,
-    programs: parking_lot::Mutex<HashMap<Hash, Weak<Compilation>>>,
+    programs: Arc<Programs>,
     engines: parking_lot::Mutex<Weak<Engines>>,
     runtime: tokio::runtime::Handle,
     sync_config: wasmtime::Config,
@@ -203,8 +213,12 @@ impl WasmtimeRuntime {
         if let Some(existing) = programs.get(&hash).and_then(Weak::upgrade) {
             return existing;
         }
-        programs.retain(|_, entry| entry.strong_count() != 0);
-        let pending = Compilation::new(self.engines());
+        let pending = Arc::new(Compilation {
+            hash,
+            programs: Arc::downgrade(&self.programs),
+            engines: self.engines(),
+            modules: OnceCell::new(),
+        });
         programs.insert(hash, Arc::downgrade(&pending));
         pending
     }
@@ -530,6 +544,7 @@ mod tests {
         let second = runtime.programs.lock()[&hash_bytes(&other)].clone();
         let (main, procedures) = launch(wasm)?;
         drop(actors);
+        assert!(!runtime.programs.lock().contains_key(&hash_bytes(&other)));
         assert!(second.upgrade().is_none());
         assert!(first.upgrade().is_some());
         drop(main);
@@ -538,11 +553,26 @@ mod tests {
         drop(procedures);
         assert!(first.upgrade().is_some());
         drop(later);
+        assert!(runtime.programs.lock().is_empty());
         assert!(first.upgrade().is_none());
         assert!(runtime.engines.lock().upgrade().is_none());
         drop(launch(wasm)?);
         assert_eq!(runtime.compilation_count.load(Ordering::Relaxed), 3);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_cleanup_preserves_a_replacement_for_the_same_program() {
+        let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
+        let hash = spacetimedb_sats::hash::hash_bytes(b"program");
+        let original = runtime.compilation(hash);
+        // Model the interval after the strong count reaches zero but before Drop acquires the lock.
+        runtime.programs.lock().remove(&hash);
+        let replacement = runtime.compilation(hash);
+        drop(original);
+        assert!(Arc::ptr_eq(&replacement, &runtime.compilation(hash)));
+        drop(replacement);
+        assert!(runtime.programs.lock().is_empty());
     }
 
     #[tokio::test]
@@ -581,11 +611,11 @@ mod tests {
             let async_module = compile_and_call(&engines.async_engine)?;
             let main = WasmtimeModule::new(
                 engines.sync_linker.instantiate_pre(&sync_module)?,
-                Compilation::new(engines.clone()),
+                runtime.compilation(spacetimedb_sats::hash::hash_bytes(WASM)),
             );
             let procedures = WasmtimeAsyncModule::new(
                 engines.async_linker.instantiate_pre(&async_module)?,
-                Compilation::new(engines.clone()),
+                runtime.compilation(spacetimedb_sats::hash::hash_bytes(WASM)),
             );
             for cache in [&sync_cache, &async_cache] {
                 assert_eq!(cache.cache_misses(), 1);
@@ -607,14 +637,14 @@ mod tests {
             let module = wasmtime::Module::new(&engines.sync_engine, empty).unwrap();
             WasmtimeModule::new(
                 engines.sync_linker.instantiate_pre(&module).unwrap(),
-                Compilation::new(engines.clone()),
+                runtime.compilation(spacetimedb_sats::hash::hash_bytes(empty)),
             )
         };
         let procedures = {
             let module = wasmtime::Module::new(&engines.async_engine, empty).unwrap();
             WasmtimeAsyncModule::new(
                 engines.async_linker.instantiate_pre(&module).unwrap(),
-                Compilation::new(engines.clone()),
+                runtime.compilation(spacetimedb_sats::hash::hash_bytes(empty)),
             )
         };
         drop(engines);
