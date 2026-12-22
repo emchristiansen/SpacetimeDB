@@ -215,10 +215,10 @@ pub(crate) fn run_query_for_view(
         if plan.reads_from_view(true) || plan.reads_from_view(false) {
             bail!("view definition cannot read from other views");
         }
-        if source_schema.row_type != *expected_row_type {
+        if source_schema.get_row_type() != expected_row_type {
             bail!(
                 "query returns `{}` but view expects `{}`",
-                fmt_algebraic_type(&AlgebraicType::Product(source_schema.row_type.clone())),
+                fmt_algebraic_type(&AlgebraicType::Product(source_schema.get_row_type().clone())),
                 fmt_algebraic_type(&AlgebraicType::Product(expected_row_type.clone())),
             );
         }
