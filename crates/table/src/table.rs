@@ -665,7 +665,7 @@ impl Table {
 
         // Update the schema.
         let old_column_schemas = self.with_mut_schema(|s| {
-            s.row_type = new_row_type;
+            s.row_type = Arc::new(new_row_type);
             Arc::unwrap_or_clone(mem::replace(&mut s.columns, Arc::new(column_schemas)))
         });
 
