@@ -16,6 +16,10 @@ pub use txdata::Txdata;
 /// The transaction payload of the commitlog (i.e. individual records in the log)
 /// must satisfy this trait.
 pub trait Encode {
+    /// Whether a counting pass can precede encoding without changing the payload or its effects.
+    /// Custom encoders retain the original single call unless they opt in.
+    const CAN_PRECOUNT: bool = false;
+
     /// Encode `self` to the given buffer.
     fn encode_record<W: BufWriter>(&self, writer: &mut W);
 }
@@ -27,6 +31,8 @@ impl<T: Encode> Encode for Arc<T> {
 }
 
 impl Encode for ProductValue {
+    const CAN_PRECOUNT: bool = true;
+
     fn encode_record<W: BufWriter>(&self, writer: &mut W) {
         self.serialize(bsatn::Serializer::new(writer))
             .expect("bsatn serialize should never fail");

@@ -493,6 +493,8 @@ impl<T: Encode> Mutations<T> {
 }
 
 impl<T: Encode> Encode for Txdata<T> {
+    const CAN_PRECOUNT: bool = T::CAN_PRECOUNT;
+
     fn encode_record<W: BufWriter>(&self, writer: &mut W) {
         self.encode(writer)
     }
