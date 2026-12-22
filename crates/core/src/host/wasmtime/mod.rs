@@ -23,10 +23,26 @@ mod pooling_stack_creator;
 mod wasm_instance_env;
 mod wasmtime_module;
 
-type Compilation = OnceCell<(WasmtimeModule, WasmtimeAsyncModule)>;
+type Prelinked = wasmtime::InstancePre<WasmInstanceEnv>;
+
+struct Compilation {
+    engines: Arc<Engines>,
+    modules: OnceCell<(Prelinked, Prelinked)>,
+}
+
+impl Compilation {
+    fn new(engines: Arc<Engines>) -> Arc<Self> {
+        Arc::new(Self {
+            engines,
+            modules: OnceCell::new(),
+        })
+    }
+}
 
 pub struct WasmtimeRuntime {
-    compiling: parking_lot::Mutex<HashMap<Hash, Weak<Compilation>>>,
+    #[cfg(test)]
+    compilation_count: std::sync::atomic::AtomicUsize,
+    programs: parking_lot::Mutex<HashMap<Hash, Weak<Compilation>>>,
     engines: parking_lot::Mutex<Weak<Engines>>,
     runtime: tokio::runtime::Handle,
     sync_config: wasmtime::Config,
@@ -64,7 +80,9 @@ pub(crate) fn epoch_ticker(mut on_tick: impl 'static + Send + FnMut() -> Option<
 impl WasmtimeRuntime {
     pub fn new(data_dir: Option<&ServerDataDir>, config: WasmConfig) -> Self {
         Self {
-            compiling: Default::default(),
+            #[cfg(test)]
+            compilation_count: Default::default(),
+            programs: Default::default(),
             engines: parking_lot::Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
             sync_config: wasmtime_config(data_dir, false),
@@ -179,20 +197,37 @@ fn wasm_worker_thread_name(database_identity: &spacetimedb_lib::Identity) -> Str
 
 impl WasmtimeRuntime {
     // A cold disk cache lets every simultaneous publisher compile the same program.
-    // Only overlapping launches share prelinked code, never stores or database state.
+    // Each live actor retains the prelinked code, but owns its own stores and database state.
     fn compilation(&self, hash: Hash) -> Arc<Compilation> {
-        let mut compiling = self.compiling.lock();
-        if let Some(existing) = compiling.get(&hash).and_then(Weak::upgrade) {
+        let mut programs = self.programs.lock();
+        if let Some(existing) = programs.get(&hash).and_then(Weak::upgrade) {
             return existing;
         }
-        compiling.retain(|_, entry| entry.strong_count() != 0);
-        let pending = Arc::new(Compilation::new());
-        compiling.insert(hash, Arc::downgrade(&pending));
+        programs.retain(|_, entry| entry.strong_count() != 0);
+        let pending = Compilation::new(self.engines());
+        programs.insert(hash, Arc::downgrade(&pending));
         pending
     }
 
-    fn compile(&self, program_bytes: &[u8]) -> anyhow::Result<(WasmtimeModule, WasmtimeAsyncModule)> {
-        let engines = self.engines();
+    fn modules(&self, hash: Hash, program_bytes: &[u8]) -> anyhow::Result<(WasmtimeModule, WasmtimeAsyncModule)> {
+        // The registry lock is released before compilation so different programs can compile in parallel.
+        let program = self.compilation(hash);
+        let (sync, procedures) = program
+            .modules
+            .get_or_try_init(|| {
+                #[cfg(test)]
+                self.compilation_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Self::compile(&program.engines, program_bytes)
+            })?
+            .clone();
+        Ok((
+            WasmtimeModule::new(sync, program.clone()),
+            WasmtimeAsyncModule::new(procedures, program),
+        ))
+    }
+
+    fn compile(engines: &Engines, program_bytes: &[u8]) -> anyhow::Result<(Prelinked, Prelinked)> {
         let module = wasmtime::Module::new(&engines.sync_engine, program_bytes)
             .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
 
@@ -214,8 +249,6 @@ impl WasmtimeRuntime {
             .instantiate_pre(&procedure_module)
             .map_err(|e| InitializationError::Instantiation(e.into()))?;
 
-        let module = WasmtimeModule::new(module, engines.clone());
-        let procedure_module = WasmtimeAsyncModule::new(procedure_module, engines);
         Ok((module, procedure_module))
     }
 
@@ -225,9 +258,7 @@ impl WasmtimeRuntime {
         program_bytes: &[u8],
         core: AllocatedJobCore,
     ) -> anyhow::Result<super::module_host::ModuleWithInstance> {
-        // Release the map lock before compilation so unrelated programs can compile in parallel.
-        let pending = self.compilation(mcc.program_hash);
-        let (module, procedure_module) = pending.get_or_try_init(|| self.compile(program_bytes))?.clone();
+        let (module, procedure_module) = self.modules(mcc.program_hash, program_bytes)?;
         let thread_name = wasm_worker_thread_name(&mcc.replica_ctx.database_identity);
 
         let (module, init_inst) = WasmModuleHostActor::new(mcc, module)?;
@@ -470,22 +501,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn overlapping_launches_share_compilation_until_the_last_launch_finishes() -> anyhow::Result<()> {
+    async fn concurrent_launches_compile_once_per_live_program() -> anyhow::Result<()> {
+        use spacetimedb_sats::hash::hash_bytes;
+        use std::sync::atomic::Ordering;
+        use std::sync::Barrier;
+
         // (module (import "spacetime_10.1" "bytes_source_remaining_length" (func (param i32 i32) (result i32))))
         let wasm = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\
                      \x02\x30\x01\x0espacetime_10.1\x1dbytes_source_remaining_length\0\0";
+        // Add a memory section to make a second valid program.
+        let other = [wasm.as_slice(), b"\x05\x03\x01\0\x01"].concat();
         let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
-        let hash = spacetimedb_sats::hash::hash_bytes(wasm);
-        let first = runtime.compilation(hash);
-        let second = runtime.compilation(hash);
-        let other = runtime.compilation(spacetimedb_sats::hash::hash_bytes(b"other"));
-        assert!(!Arc::ptr_eq(&first, &other));
-        first.get_or_try_init(|| runtime.compile(wasm))?;
-        drop(first);
-        second.get_or_init(|| panic!("compiled the same program twice"));
-        drop(second);
-        assert!(runtime.compilation(hash).get().is_none());
+        let programs = [wasm.as_slice(), &other, wasm.as_slice(), &other];
+        let start = Barrier::new(programs.len());
+        let launch = |bytes: &[u8]| runtime.modules(hash_bytes(bytes), bytes);
+        let actors = std::thread::scope(|scope| {
+            let start = &start;
+            let threads = programs.map(|bytes| {
+                scope.spawn(move || {
+                    start.wait();
+                    launch(bytes)
+                })
+            });
+            threads.map(|thread| thread.join().unwrap().unwrap())
+        });
+        assert_eq!(runtime.compilation_count.load(Ordering::Relaxed), 2);
+        let first = runtime.programs.lock()[&hash_bytes(wasm)].clone();
+        let second = runtime.programs.lock()[&hash_bytes(&other)].clone();
+        let (main, procedures) = launch(wasm)?;
+        drop(actors);
+        assert!(second.upgrade().is_none());
+        assert!(first.upgrade().is_some());
+        drop(main);
+        let later = launch(wasm)?;
+        assert_eq!(runtime.compilation_count.load(Ordering::Relaxed), 2);
+        drop(procedures);
+        assert!(first.upgrade().is_some());
+        drop(later);
+        assert!(first.upgrade().is_none());
         assert!(runtime.engines.lock().upgrade().is_none());
+        drop(launch(wasm)?);
+        assert_eq!(runtime.compilation_count.load(Ordering::Relaxed), 3);
         Ok(())
     }
 
@@ -523,9 +579,14 @@ mod tests {
             let prior = Arc::downgrade(&engines);
             let sync_module = compile_and_call(&engines.sync_engine)?;
             let async_module = compile_and_call(&engines.async_engine)?;
-            let main = WasmtimeModule::new(engines.sync_linker.instantiate_pre(&sync_module)?, engines.clone());
-            let procedures =
-                WasmtimeAsyncModule::new(engines.async_linker.instantiate_pre(&async_module)?, engines.clone());
+            let main = WasmtimeModule::new(
+                engines.sync_linker.instantiate_pre(&sync_module)?,
+                Compilation::new(engines.clone()),
+            );
+            let procedures = WasmtimeAsyncModule::new(
+                engines.async_linker.instantiate_pre(&async_module)?,
+                Compilation::new(engines.clone()),
+            );
             for cache in [&sync_cache, &async_cache] {
                 assert_eq!(cache.cache_misses(), 1);
                 assert_eq!(cache.cache_hits(), expected_hits);
@@ -544,11 +605,17 @@ mod tests {
         let empty = b"\0asm\x01\0\0\0";
         let main = {
             let module = wasmtime::Module::new(&engines.sync_engine, empty).unwrap();
-            WasmtimeModule::new(engines.sync_linker.instantiate_pre(&module).unwrap(), engines.clone())
+            WasmtimeModule::new(
+                engines.sync_linker.instantiate_pre(&module).unwrap(),
+                Compilation::new(engines.clone()),
+            )
         };
         let procedures = {
             let module = wasmtime::Module::new(&engines.async_engine, empty).unwrap();
-            WasmtimeAsyncModule::new(engines.async_linker.instantiate_pre(&module).unwrap(), engines.clone())
+            WasmtimeAsyncModule::new(
+                engines.async_linker.instantiate_pre(&module).unwrap(),
+                Compilation::new(engines.clone()),
+            )
         };
         drop(engines);
         assert!(Arc::ptr_eq(&prior.upgrade().unwrap(), &runtime.engines()));

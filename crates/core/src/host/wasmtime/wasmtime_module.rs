@@ -42,20 +42,20 @@ fn log_traceback(func_type: &str, func: &str, e: &anyhow::Error) {
 #[derive(Clone)]
 pub struct WasmtimeModule {
     module: InstancePre<WasmInstanceEnv>,
-    _engines: Arc<super::Engines>,
+    _program: Arc<super::Compilation>,
 }
 
 #[derive(Clone)]
 pub struct WasmtimeAsyncModule {
     module: InstancePre<WasmInstanceEnv>,
-    _engines: Arc<super::Engines>,
+    _program: Arc<super::Compilation>,
 }
 
 impl WasmtimeModule {
-    pub(super) fn new(module: InstancePre<WasmInstanceEnv>, engines: Arc<super::Engines>) -> Self {
+    pub(super) fn new(module: InstancePre<WasmInstanceEnv>, program: Arc<super::Compilation>) -> Self {
         WasmtimeModule {
             module,
-            _engines: engines,
+            _program: program,
         }
     }
 
@@ -67,10 +67,10 @@ impl WasmtimeModule {
 }
 
 impl WasmtimeAsyncModule {
-    pub(super) fn new(module: InstancePre<WasmInstanceEnv>, engines: Arc<super::Engines>) -> Self {
+    pub(super) fn new(module: InstancePre<WasmInstanceEnv>, program: Arc<super::Compilation>) -> Self {
         WasmtimeAsyncModule {
             module,
-            _engines: engines,
+            _program: program,
         }
     }
 
