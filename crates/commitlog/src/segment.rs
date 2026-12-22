@@ -6,6 +6,7 @@ use std::{
 };
 
 use log::{debug, warn};
+use spacetimedb_sats::buffer::CountWriter;
 
 use crate::{
     commit::{self, Commit, StoredCommit},
@@ -112,6 +113,20 @@ pub struct Writer<W: io::Write> {
     pub(crate) offset_index_head: Option<OffsetIndexWriter>,
 }
 
+// The engine persists its system schema at offset zero and installs the module at offset one.
+const MODULE_INSTALL_OFFSET: TxOffset = 1;
+
+fn encode_module_install<T: Encode>(records: &mut Vec<u8>, payload: &T) {
+    // A short version string after the module bytes can double a multi-MiB allocation.
+    // Count the complete record without copying its byte slices or disturbing a batched prefix.
+    if T::CAN_PRECOUNT {
+        let mut counter = CountWriter::default();
+        payload.encode_record(&mut counter);
+        records.reserve_exact(counter.finish());
+    }
+    payload.encode_record(records);
+}
+
 impl<W: io::Write> Writer<W> {
     pub fn commit<T: Into<Transaction<U>>, U: Encode>(
         &mut self,
@@ -134,7 +149,11 @@ impl<W: io::Write> Writer<W> {
                 "maximum number of transactions in a single commit exceeded"
             );
             self.commit.n += 1;
-            tx.txdata.encode_record(&mut self.commit.records);
+            if tx.offset == MODULE_INSTALL_OFFSET {
+                encode_module_install(&mut self.commit.records, &tx.txdata);
+            } else {
+                tx.txdata.encode_record(&mut self.commit.records);
+            }
         }
 
         if self.commit.n == 0 {
@@ -173,7 +192,9 @@ impl<W: io::Write> Writer<W> {
         // Offset zero bootstraps system tables and offset one installs the module.
         // They can reach the writer together or in separate commits.
         // Release that one-off allocation only after the writer has consumed all records.
-        if tx_range_start <= 1 && self.commit.records.capacity() > Options::DEFAULT_WRITE_BUFFER_SIZE {
+        if tx_range_start <= MODULE_INSTALL_OFFSET
+            && self.commit.records.capacity() > Options::DEFAULT_WRITE_BUFFER_SIZE
+        {
             self.commit.records = Vec::new();
         } else {
             self.commit.records.clear();
@@ -948,6 +969,54 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(txs, commits.into_iter().flatten().map(Into::into).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn custom_encoder_is_called_once_even_at_module_install_offset() {
+        struct SingleUse(std::cell::Cell<bool>);
+        impl Encode for SingleUse {
+            fn encode_record<W: spacetimedb_sats::buffer::BufWriter>(&self, writer: &mut W) {
+                assert!(!self.0.replace(true));
+                writer.put_u8(42);
+            }
+        }
+
+        let repo = repo::Memory::unlimited();
+        let mut writer =
+            repo::create_segment_writer(&repo, Options::default(), Commit::DEFAULT_EPOCH, MODULE_INSTALL_OFFSET)
+                .unwrap();
+        writer
+            .commit([(MODULE_INSTALL_OFFSET, SingleUse(false.into()))])
+            .unwrap();
+        assert_eq!(writer.next_tx_offset(), MODULE_INSTALL_OFFSET + 1);
+    }
+
+    #[test]
+    fn module_install_reserves_the_record_once_after_a_batched_prefix() {
+        use crate::payload::txdata::{Mutations, Ops, TableId, Txdata};
+        use spacetimedb_sats::{product, AlgebraicValue, ArrayValue};
+
+        let bytes = vec![42; Options::DEFAULT_WRITE_BUFFER_SIZE].into_boxed_slice();
+        let row = product![AlgebraicValue::Array(ArrayValue::U8(bytes)), "version"];
+        let record = Txdata {
+            inputs: None,
+            outputs: None,
+            mutations: Some(Mutations {
+                inserts: [Ops {
+                    table_id: TableId(1),
+                    rowdata: [row].into(),
+                }]
+                .into(),
+                deletes: Box::default(),
+                truncates: Box::default(),
+            }),
+        };
+        let mut expected = vec![7; 32];
+        let mut records = expected.clone();
+        record.encode_record(&mut expected);
+        encode_module_install(&mut records, &record);
+        assert_eq!(records, expected);
+        assert!(records.capacity() < Options::DEFAULT_WRITE_BUFFER_SIZE * 2);
     }
 
     #[test]
