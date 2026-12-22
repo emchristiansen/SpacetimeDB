@@ -180,7 +180,8 @@ pub struct TableSchema {
 
     /// The columns of the table.
     /// The ordering of the columns is significant. Columns are frequently identified by `ColId`, that is, position in this list.
-    pub columns: Vec<ColumnSchema>,
+    /// Share expanded column types across index, constraint and sequence changes.
+    pub columns: Arc<Vec<ColumnSchema>>,
 
     /// The primary key of the table, if present. Must refer to a valid column.
     ///
@@ -251,7 +252,7 @@ impl TableSchema {
             table_id,
             table_name,
             view_info,
-            columns,
+            columns: Arc::new(columns),
             indexes,
             constraints,
             sequences,
@@ -325,7 +326,7 @@ impl TableSchema {
     /// For use by the core database engine after assigning a table id.
     pub fn update_table_id(&mut self, id: TableId) {
         self.table_id = id;
-        self.columns.iter_mut().for_each(|c| c.table_id = id);
+        self.columns_mut().iter_mut().for_each(|c| c.table_id = id);
         self.indexes.iter_mut().for_each(|i| i.table_id = id);
         self.constraints.iter_mut().for_each(|c| c.table_id = id);
         self.sequences.iter_mut().for_each(|s| s.table_id = id);
@@ -350,7 +351,12 @@ impl TableSchema {
 
     /// Convert a table schema into a list of columns.
     pub fn into_columns(self) -> Vec<ColumnSchema> {
-        self.columns
+        Arc::unwrap_or_clone(self.columns)
+    }
+
+    /// Copy column definitions only if a prior schema still needs them.
+    pub fn columns_mut(&mut self) -> &mut Vec<ColumnSchema> {
+        Arc::make_mut(&mut self.columns)
     }
 
     /// Get the columns of the table. Only immutable access to the columns is provided.
@@ -572,7 +578,7 @@ impl TableSchema {
     /// This guarantee all columns can be queried for it constraints.
     pub fn backcompat_column_constraints(&self) -> BTreeMap<ColList, Constraints> {
         let mut result = self.backcompat_constraints();
-        for col in &self.columns {
+        for col in self.columns() {
             result.entry(col_list![col.col_pos]).or_insert(Constraints::unset());
         }
         result
@@ -715,7 +721,7 @@ impl TableSchema {
         // so the table is at the root.
         let full_name: NamespacedIdentifier = self.table_name.clone().into();
         let local_name = full_name.local_name().clone();
-        for col in &mut self.columns {
+        for col in self.columns_mut() {
             let def: &ColumnDef = module_def.lookup((&local_name, &col.col_name)).unwrap();
             col.col_type = def.ty.clone();
         }
@@ -1070,7 +1076,7 @@ impl Schema for TableSchema {
         let def_table_type: StTableType = (def.table_type).into();
         ensure_eq!(self.table_type, def_table_type, "Table type mismatch");
 
-        for col in &self.columns {
+        for col in self.columns() {
             let col_def = def
                 .columns
                 .get(col.col_pos.0 as usize)
@@ -1704,6 +1710,20 @@ mod tests {
                 module: sub.finish(),
             }]));
         root.try_into().expect("should be a valid module definition")
+    }
+
+    #[test]
+    fn schema_clones_share_columns_until_a_column_changes() {
+        let def = module_with_table();
+        let table = def.tables().next().unwrap();
+        let original = TableSchema::from_module_def(&def, table, (), TableId::SENTINEL);
+        let mut revised = original.clone();
+        revised.indexes.clear();
+        assert!(Arc::ptr_eq(&original.columns, &revised.columns));
+        revised.update_table_id(TableId(42));
+        assert_eq!(original.columns()[0].table_id, TableId::SENTINEL);
+        assert_eq!(revised.columns()[0].table_id, TableId(42));
+        assert!(!Arc::ptr_eq(&original.columns, &revised.columns));
     }
 
     #[test]

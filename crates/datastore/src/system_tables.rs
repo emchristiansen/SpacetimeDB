@@ -974,7 +974,7 @@ fn st_schema(name: &str, id: TableId) -> TableSchema {
     // Accessor aliases are not persisted for system tables in `st_*` metadata rows yet.
     // Keep canonical system schemas alias-free so raw reconstruction and cached schemas agree.
     result.alias = None;
-    for column in &mut result.columns {
+    for column in result.columns_mut() {
         column.alias = None;
     }
     for index in &mut result.indexes {
@@ -1779,7 +1779,15 @@ impl TryFrom<RowRef<'_>> for StModuleRow {
 
 impl From<StModuleRow> for ProductValue {
     fn from(row: StModuleRow) -> Self {
-        to_product_value(&row)
+        // Move the program into the row instead of copying it through a serializer.
+        spacetimedb_sats::product![
+            row.database_identity,
+            row.owner_identity,
+            row.program_kind.0,
+            row.program_hash.to_u256(),
+            AlgebraicValue::Array(ArrayValue::U8(row.program_bytes)),
+            AlgebraicValue::String(row.module_version),
+        ]
     }
 }
 

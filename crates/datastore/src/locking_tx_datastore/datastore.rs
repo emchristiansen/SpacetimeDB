@@ -862,7 +862,7 @@ impl MutTxDatastore for Locking {
                 row.program_bytes = program.bytes;
 
                 tx.delete(ST_MODULE_ID, ptr)?;
-                tx.insert_via_serialize_bsatn(ST_MODULE_ID, &row).map(drop)
+                tx.insert_module(row)
             }
 
             None => Err(anyhow!(
@@ -4238,12 +4238,12 @@ pub(crate) mod tests {
             [PendingSchemaChange::TableAlterRowType(tid, old_columns)]
                 if *tid == table_id && old_columns == &columns_original
         );
-        assert_eq!(tx.get_schema(table_id).unwrap().columns, columns.clone());
+        assert_eq!(tx.get_schema(table_id).unwrap().columns(), columns);
         let _ = datastore.rollback_mut_tx(tx);
 
         // Assert no change to the schema type and index keys.
         let mut tx = begin_mut_tx(&datastore);
-        assert_eq!(tx.get_schema(table_id).unwrap().columns, columns_original);
+        assert_eq!(tx.get_schema(table_id).unwrap().columns(), columns_original);
         let index_key_types = |tx: &MutTxId| {
             tx.committed_state_write_lock
                 .get_table(table_id)
@@ -4259,7 +4259,7 @@ pub(crate) mod tests {
         datastore.alter_table_row_type_mut_tx(&mut tx, table_id, columns.clone())?;
         let expected_row_type = columns_to_row_type(&columns);
         let schema = tx.get_schema(table_id).unwrap();
-        assert_eq!(schema.columns, columns);
+        assert_eq!(schema.columns(), columns);
         assert_eq!(schema.get_row_type(), &expected_row_type);
         let sum_val = SumValue::new(1, 42u8);
         let id = 24u64;

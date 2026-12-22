@@ -666,7 +666,7 @@ impl Table {
         // Update the schema.
         let old_column_schemas = self.with_mut_schema(|s| {
             s.row_type = new_row_type;
-            mem::replace(&mut s.columns, column_schemas)
+            Arc::unwrap_or_clone(mem::replace(&mut s.columns, Arc::new(column_schemas)))
         });
 
         // Recompute the index types.
@@ -680,7 +680,7 @@ impl Table {
     /// # Safety
     ///
     /// This is safe when a `ChangeColumnsError` would not occur
-    /// when using `other.get_schema().columns.clone()`.
+    /// when using `other.get_schema().columns().to_vec()`.
     /// The actual safety requirements are more complex but the above
     /// is a super-set of the actual requirements.
     pub unsafe fn set_layout_and_schema_to(&mut self, other: &Table) {

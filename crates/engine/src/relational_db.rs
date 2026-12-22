@@ -28,7 +28,7 @@ use spacetimedb_datastore::system_tables::{
     system_tables, StModuleRow, StOutboundStreamRow, ST_CLIENT_ID, ST_CONNECTION_CREDENTIALS_ID, ST_OUTBOUND_STREAM_ID,
     ST_VIEW_SUB_ID,
 };
-use spacetimedb_datastore::system_tables::{StFields, StVarFields, StVarName, StVarRow, ST_MODULE_ID, ST_VAR_ID};
+use spacetimedb_datastore::system_tables::{StFields, StVarFields, StVarName, StVarRow, ST_VAR_ID};
 use spacetimedb_datastore::traits::{
     InsertFlags, IsolationLevel, Metadata, MutTx as _, MutTxDatastore, Program, RowTypeForTable, Tx as _, TxDatastore,
     UpdateFlags,
@@ -616,7 +616,7 @@ impl RelationalDB {
             program_bytes: program.bytes,
             module_version: ONLY_MODULE_VERSION.into(),
         };
-        Ok(tx.insert_via_serialize_bsatn(ST_MODULE_ID, &row).map(drop)?)
+        Ok(tx.insert_module(row)?)
     }
 
     /// Obtain the [`Metadata`] of this database.
