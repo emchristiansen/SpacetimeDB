@@ -158,6 +158,13 @@ async fn inspect_observed(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            // Resolve the caller's per-user directory before clearing the environment.
+            #[cfg(unix)]
+            if host_type.eq_ignore_ascii_case("wasm") {
+                if let Some(root) = dirs::cache_dir() {
+                    command.arg("--wasm-cache-dir").arg(root.join("spacetimedb/schema-v1"));
+                }
+            }
             configure_inspector_environment(&mut command);
             let mut child = command.spawn().context("Cannot start local module schema inspection")?;
             observation.started(child.id());

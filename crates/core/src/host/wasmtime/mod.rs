@@ -20,6 +20,8 @@ pub use wasmtime_module::{WasmtimeAsyncModule, WasmtimeInstance, WasmtimeModule}
 
 #[cfg(unix)]
 mod pooling_stack_creator;
+#[cfg(unix)]
+mod schema_cache;
 mod wasm_instance_env;
 mod wasmtime_module;
 
@@ -55,6 +57,7 @@ pub struct WasmtimeRuntime {
     programs: Arc<Programs>,
     engines: parking_lot::Mutex<Weak<Engines>>,
     runtime: tokio::runtime::Handle,
+    schema_cache: Option<std::path::PathBuf>,
     sync_config: wasmtime::Config,
     async_config: Option<wasmtime::Config>,
     config: WasmConfig,
@@ -95,6 +98,7 @@ impl WasmtimeRuntime {
             programs: Default::default(),
             engines: parking_lot::Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
+            schema_cache: None,
             sync_config: wasmtime_config(data_dir, false),
             async_config: Some(wasmtime_config(data_dir, true)),
             config,
@@ -103,10 +107,11 @@ impl WasmtimeRuntime {
 
     // The standalone inspector describes the module once and never runs procedures.
     // Validate both sets of imports against one image without optimizing for repeated calls.
-    pub(super) fn for_schema_extraction(config: WasmConfig) -> Self {
+    pub(super) fn for_schema_extraction(config: WasmConfig, cache: Option<std::path::PathBuf>) -> Self {
         let mut runtime = Self::new(None, config);
         runtime.sync_config.cranelift_opt_level(wasmtime::OptLevel::None);
         runtime.async_config = None;
+        runtime.schema_cache = cache;
         runtime
     }
 
@@ -243,7 +248,7 @@ impl WasmtimeRuntime {
                 #[cfg(test)]
                 self.compilation_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Self::compile(&program.engines, program_bytes)
+                self.compile(&program.engines, program_bytes)
             })?
             .clone();
         Ok((
@@ -252,9 +257,13 @@ impl WasmtimeRuntime {
         ))
     }
 
-    fn compile(engines: &Engines, program_bytes: &[u8]) -> anyhow::Result<(Prelinked, Prelinked)> {
-        let module = wasmtime::Module::new(&engines.sync_engine, program_bytes)
-            .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
+    fn compile(&self, engines: &Engines, program_bytes: &[u8]) -> anyhow::Result<(Prelinked, Prelinked)> {
+        let module = match &self.schema_cache {
+            #[cfg(unix)]
+            Some(dir) => schema_cache::compile(&engines.sync_engine, program_bytes, dir),
+            _ => wasmtime::Module::new(&engines.sync_engine, program_bytes),
+        }
+        .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
 
         let func_imports = module
             .imports()
@@ -535,8 +544,8 @@ mod tests {
 
     #[tokio::test]
     async fn schema_extraction_links_both_lanes_to_one_compiled_module() -> anyhow::Result<()> {
-        let runtime = WasmtimeRuntime::for_schema_extraction(WasmConfig::default());
-        let (main, procedures) = WasmtimeRuntime::compile(&runtime.engines(), IMPORTING_MODULE)?;
+        let runtime = WasmtimeRuntime::for_schema_extraction(WasmConfig::default(), None);
+        let (main, procedures) = runtime.compile(&runtime.engines(), IMPORTING_MODULE)?;
         assert!(wasmtime::Module::same(main.module(), procedures.module()));
         Ok(())
     }
