@@ -95,8 +95,8 @@ impl Entry {
             return None;
         }
         // SAFETY: Only the trusted user can write this private directory and file.
-        // Our writer stores only Module::serialize output, bound to the key by the
-        // checksum to catch corruption. The owned copy cannot change during use.
+        // The checksum binds Module::serialize output to the key and catches corruption.
+        // The owned copy cannot change during use.
         // Wasmtime checks the image against this engine before returning a module.
         unsafe { Module::deserialize(engine, image) }.ok()
     }
@@ -104,7 +104,7 @@ impl Entry {
     fn publish(&self, module: &Module) -> anyhow::Result<()> {
         let image = module.serialize()?;
         let tmp = format!("{}.tmp", self.key);
-        // Only the lock holder writes this name. Recover from a killed writer.
+        // Only the lock holder writes this name, so it can remove a killed writer's temporary file.
         let _ = unlinkat(&self.dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
         let mut file = File::from(openat(
             &self.dir,

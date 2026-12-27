@@ -57,9 +57,14 @@
 
         craneLib = (crane.mkLib pkgs).overrideToolchain rustStable;
 
-        # We don't use craneLib.cleanCargoSource here because we have a lot of non-Rust files in our repo.
-        # I (pgoldman 2025-10-17) am too lazy to properly compose together source cleaners appropriately.
-        src = lib.cleanSource ./.;
+        # The trailing tilde belongs to a Cargo workspace member.
+        # Keep it even though cleanSourceFilter normally skips editor backups.
+        src = lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            (type == "directory" && baseNameOf path == "test-harness~")
+            || lib.cleanSourceFilter path type;
+        };
 
         # Arguments we'll pass to all of our derivations.
         commonArgs = {
@@ -103,8 +108,9 @@
             for profile in release debug; do
               target_dir="''${CARGO_TARGET_DIR:-target}"
               lib="$target_dir/$profile/gn_out/obj/librusty_v8.a"
-              if compgen -G "$target_dir/$profile/build/v8-*" > /dev/null \
-                 && [ ! -f "$lib" ]; then
+              # The minimal Nix build shell lacks the compgen builtin.
+              builds=("$target_dir/$profile/build"/v8-*)
+              if [ -d "''${builds[0]}" ] && [ ! -f "$lib" ]; then
                 echo "librusty_v8.a missing at $lib; cleaning and rebuilding v8."
                 cargo clean -p v8 || true
                 if [ "$profile" = release ]; then
