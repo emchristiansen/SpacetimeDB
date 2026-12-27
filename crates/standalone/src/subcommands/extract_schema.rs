@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
-use spacetimedb::host::extract_schema;
+use spacetimedb::host::extract_schema_with_cache;
 use spacetimedb::messages::control_db;
 use spacetimedb_lib::{db::raw_def::v10::RawModuleDefV10, sats, RawModuleDef};
 
@@ -17,6 +17,10 @@ struct Args {
     /// The type of module
     #[arg(long)]
     host_type: Option<HostType>,
+
+    /// Private directory for compiled Wasm shared by inspectors on Unix.
+    #[arg(long)]
+    wasm_cache_dir: Option<PathBuf>,
 }
 
 #[derive(clap::ValueEnum, Copy, Clone)]
@@ -65,7 +69,7 @@ pub async fn exec(args: &ArgMatches) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("could not read module file {}", args.module.display()))?;
 
-    let module_def = extract_schema(program_bytes.into(), host_type.into()).await?;
+    let module_def = extract_schema_with_cache(program_bytes.into(), host_type.into(), args.wasm_cache_dir).await?;
 
     let raw_def = RawModuleDef::V10(RawModuleDefV10::from(module_def));
 

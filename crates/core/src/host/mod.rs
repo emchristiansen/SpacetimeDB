@@ -27,9 +27,10 @@ mod wasm_common;
 
 pub use disk_storage::DiskStorage;
 pub use host_controller::{
-    extract_schema, BootstrapCompletion, CallProcedureReturn, CallResult, ExternalDurability, ExternalStorage,
-    HostController, HostRuntimeConfig, InitialEnvironmentSource, MigratePlanResult, ModuleHostWithBootstrap,
-    ProcedureCallResult, ProgramStorage, ReducerCallResult, ReducerCallResultWithTxOffset, ReducerOutcome,
+    extract_schema, extract_schema_with_cache, BootstrapCompletion, CallProcedureReturn, CallResult,
+    ExternalDurability, ExternalStorage, HostController, HostRuntimeConfig, InitialEnvironmentSource,
+    MigratePlanResult, ModuleHostWithBootstrap, ProcedureCallResult, ProgramStorage, ReducerCallResult,
+    ReducerCallResultWithTxOffset, ReducerOutcome,
 };
 pub use idc_actor::IdcConfig;
 pub use module_host::{

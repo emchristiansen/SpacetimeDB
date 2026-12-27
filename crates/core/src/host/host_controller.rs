@@ -286,10 +286,14 @@ impl HostRuntimeConfig {
 }
 
 impl HostRuntimes {
-    fn new(data_dir: Option<&ServerDataDir>, config: HostRuntimeConfig) -> Arc<Self> {
+    fn new(
+        data_dir: Option<&ServerDataDir>,
+        config: HostRuntimeConfig,
+        schema_cache: Option<std::path::PathBuf>,
+    ) -> Arc<Self> {
         let wasmtime = match data_dir {
             Some(dir) => WasmtimeRuntime::new(Some(dir), config.wasm),
-            None => WasmtimeRuntime::for_schema_extraction(config.wasm),
+            None => WasmtimeRuntime::for_schema_extraction(config.wasm, schema_cache),
         };
         let v8 = V8Runtime::new(config.v8);
         let module_http = config.module_http;
@@ -430,7 +434,7 @@ impl HostController {
             energy_monitor,
             memory_observer,
             persistence,
-            runtimes: HostRuntimes::new(Some(&data_dir), runtime_config),
+            runtimes: HostRuntimes::new(Some(&data_dir), runtime_config, None),
             data_dir,
             page_pool,
             bsatn_rlb_pool: BsatnRowListBuilderPool::new(),
@@ -1978,10 +1982,19 @@ pub(crate) async fn extract_schema_with_pools(
 ///
 /// Spins up a dummy host and returns the `ModuleDef` that it extracts.
 pub async fn extract_schema(program_bytes: Box<[u8]>, host_type: HostType) -> anyhow::Result<ModuleDef> {
+    extract_schema_with_cache(program_bytes, host_type, None).await
+}
+
+/// Extract a schema, optionally sharing compiled Wasm in a private Unix cache.
+pub async fn extract_schema_with_cache(
+    program_bytes: Box<[u8]>,
+    host_type: HostType,
+    cache: Option<std::path::PathBuf>,
+) -> anyhow::Result<ModuleDef> {
     extract_schema_with_pools(
         PagePool::new(None),
         BsatnRowListBuilderPool::new(),
-        &HostRuntimes::new(None, HostRuntimeConfig::default()),
+        &HostRuntimes::new(None, HostRuntimeConfig::default(), cache),
         program_bytes,
         host_type,
     )
