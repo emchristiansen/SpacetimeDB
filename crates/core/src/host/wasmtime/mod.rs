@@ -56,7 +56,7 @@ pub struct WasmtimeRuntime {
     engines: parking_lot::Mutex<Weak<Engines>>,
     runtime: tokio::runtime::Handle,
     sync_config: wasmtime::Config,
-    async_config: wasmtime::Config,
+    async_config: Option<wasmtime::Config>,
     config: WasmConfig,
 }
 
@@ -96,9 +96,18 @@ impl WasmtimeRuntime {
             engines: parking_lot::Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
             sync_config: wasmtime_config(data_dir, false),
-            async_config: wasmtime_config(data_dir, true),
+            async_config: Some(wasmtime_config(data_dir, true)),
             config,
         }
+    }
+
+    // The standalone inspector describes the module once and never runs procedures.
+    // Validate both sets of imports against one image without optimizing for repeated calls.
+    pub(super) fn for_schema_extraction(config: WasmConfig) -> Self {
+        let mut runtime = Self::new(None, config);
+        runtime.sync_config.cranelift_opt_level(wasmtime::OptLevel::None);
+        runtime.async_config = None;
+        runtime
     }
 
     // Cranelift keeps compilation scratch space in the engine after the module is gone.
@@ -111,18 +120,19 @@ impl WasmtimeRuntime {
         }
 
         let sync_engine = Engine::new(&self.sync_config).unwrap();
-        let async_engine = Engine::new(&self.async_config).unwrap();
+        let async_engine = self.async_config.as_ref().map(|config| Engine::new(config).unwrap());
         // Launches may run on a worker outside the runtime that owns the epoch ticker.
         let _guard = self.runtime.enter();
         let weak_sync_engine = sync_engine.weak();
-        let weak_async_engine = async_engine.weak();
+        // A shared engine must advance only once per tick.
+        let weak_async_engine = async_engine.as_ref().map(Engine::weak);
         epoch_ticker(move || {
             let mut ticked = false;
             if let Some(engine) = weak_sync_engine.upgrade() {
                 engine.increment_epoch();
                 ticked = true;
             }
-            if let Some(engine) = weak_async_engine.upgrade() {
+            if let Some(engine) = weak_async_engine.as_ref().and_then(|weak| weak.upgrade()) {
                 engine.increment_epoch();
                 ticked = true;
             }
@@ -132,6 +142,7 @@ impl WasmtimeRuntime {
         let mut sync_linker = Box::new(Linker::new(&sync_engine));
         WasmtimeModule::link_imports(&mut sync_linker).unwrap();
 
+        let async_engine = async_engine.unwrap_or_else(|| sync_engine.clone());
         let mut async_linker = Box::new(Linker::new(&async_engine));
         WasmtimeAsyncModule::link_imports(&mut async_linker).unwrap();
 
@@ -256,8 +267,12 @@ impl WasmtimeRuntime {
             .sync_linker
             .instantiate_pre(&module)
             .map_err(|e| InitializationError::Instantiation(e.into()))?;
-        let procedure_module = wasmtime::Module::new(&engines.async_engine, program_bytes)
-            .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?;
+        let procedure_module = if Engine::same(&engines.sync_engine, &engines.async_engine) {
+            module.module().clone()
+        } else {
+            wasmtime::Module::new(&engines.async_engine, program_bytes)
+                .map_err(|e| ModuleCreationError::WasmCompileError(e.into()))?
+        };
         let procedure_module = engines
             .async_linker
             .instantiate_pre(&procedure_module)
@@ -514,19 +529,29 @@ impl<T> NullableMemOp<T> for Result<T, MemError> {
 mod tests {
     use super::*;
 
+    // (module (import "spacetime_10.1" "bytes_source_remaining_length" (func (param i32 i32) (result i32))))
+    const IMPORTING_MODULE: &[u8] = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\
+                     \x02\x30\x01\x0espacetime_10.1\x1dbytes_source_remaining_length\0\0";
+
+    #[tokio::test]
+    async fn schema_extraction_links_both_lanes_to_one_compiled_module() -> anyhow::Result<()> {
+        let runtime = WasmtimeRuntime::for_schema_extraction(WasmConfig::default());
+        let (main, procedures) = WasmtimeRuntime::compile(&runtime.engines(), IMPORTING_MODULE)?;
+        assert!(wasmtime::Module::same(main.module(), procedures.module()));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn concurrent_launches_compile_once_per_live_program() -> anyhow::Result<()> {
         use spacetimedb_sats::hash::hash_bytes;
         use std::sync::atomic::Ordering;
         use std::sync::Barrier;
 
-        // (module (import "spacetime_10.1" "bytes_source_remaining_length" (func (param i32 i32) (result i32))))
-        let wasm = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\
-                     \x02\x30\x01\x0espacetime_10.1\x1dbytes_source_remaining_length\0\0";
+        let wasm = IMPORTING_MODULE;
         // Add a memory section to make a second valid program.
-        let other = [wasm.as_slice(), b"\x05\x03\x01\0\x01"].concat();
+        let other = [wasm, b"\x05\x03\x01\0\x01"].concat();
         let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
-        let programs = [wasm.as_slice(), &other, wasm.as_slice(), &other];
+        let programs = [wasm, &other, wasm, &other];
         let start = Barrier::new(programs.len());
         let launch = |bytes: &[u8]| runtime.modules(hash_bytes(bytes), bytes);
         let actors = std::thread::scope(|scope| {
@@ -602,7 +627,7 @@ mod tests {
         let async_cache = cache("async")?;
         let mut runtime = WasmtimeRuntime::new(None, WasmConfig::default());
         runtime.sync_config.cache(Some(sync_cache.clone()));
-        runtime.async_config.cache(Some(async_cache.clone()));
+        runtime.async_config.as_mut().unwrap().cache(Some(async_cache.clone()));
 
         for expected_hits in [0, 1] {
             let engines = runtime.engines();

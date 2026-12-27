@@ -287,7 +287,10 @@ impl HostRuntimeConfig {
 
 impl HostRuntimes {
     fn new(data_dir: Option<&ServerDataDir>, config: HostRuntimeConfig) -> Arc<Self> {
-        let wasmtime = WasmtimeRuntime::new(data_dir, config.wasm);
+        let wasmtime = match data_dir {
+            Some(dir) => WasmtimeRuntime::new(Some(dir), config.wasm),
+            None => WasmtimeRuntime::for_schema_extraction(config.wasm),
+        };
         let v8 = V8Runtime::new(config.v8);
         let module_http = config.module_http;
         Arc::new(Self {
