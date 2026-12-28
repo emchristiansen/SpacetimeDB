@@ -359,6 +359,23 @@ public partial class ReconnectTests
     }
 
     [Fact]
+    public void ExhaustedReducerReportsOutOfEnergy()
+    {
+        using var conn = Create();
+        Establish(conn);
+        ((IDbConnection)conn).InternalCallReducer(new Args());
+        var call = Assert.Single(conn.Socket.Sent.OfType<ClientMessage.CallReducer>()).CallReducer_;
+        conn.Socket.Receive(new ServerMessage.ReducerResult(new()
+        {
+            RequestId = call.RequestId,
+            Timestamp = new Timestamp(1718487771000000),
+            Result = new ReducerOutcome.OutOfEnergy(default),
+        }));
+        Pump(conn, () => conn.ReducerResults.Count != 0);
+        Assert.IsType<Status.OutOfEnergy>(Assert.Single(conn.ReducerResults));
+    }
+
+    [Fact]
     public void InFlightCallsHaveUnknownResultsAndOfflineCallsFailFast()
     {
         using var conn = Create();

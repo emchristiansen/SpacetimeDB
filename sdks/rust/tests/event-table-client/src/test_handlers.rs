@@ -22,6 +22,7 @@ macro_rules! assert_eq_or_bail {
 
 pub async fn dispatch(test: &str, db_name: &str) {
     match test {
+        "reducer-exhausts-energy" => exec_reducer_exhausts_energy(db_name).await,
         "event-table" => exec_event_table(db_name).await,
         "multiple-events" => exec_multiple_events(db_name).await,
         "events-dont-persist" => exec_events_dont_persist(db_name).await,
@@ -73,6 +74,51 @@ fn subscribe_these_then(
         .on_applied(test_counter::once::<SubscriptionEventContext, _>(callback))
         .on_error(|_ctx, error| panic!("Subscription errored: {error:?}"))
         .subscribe(queries);
+}
+
+async fn exec_reducer_exhausts_energy(db_name: &str) {
+    use spacetimedb_sdk::Status;
+
+    let counter = TestCounter::new();
+    let checked = counter.add_test("out of energy and subsequent call");
+    let _connection = connect_then(db_name, &counter, move |conn| {
+        let connection_id = conn.connection_id();
+        let nonce = 42;
+        conn.reducers
+            .exhaust_energy_then(nonce, move |ctx, result| {
+                let check = || -> anyhow::Result<()> {
+                    assert_eq_or_bail!(connection_id, ctx.connection_id());
+                    assert_eq_or_bail!(Reducer::ExhaustEnergy { nonce }, ctx.event.reducer);
+                    let Err(callback) = result else {
+                        anyhow::bail!("expected a failed reducer callback");
+                    };
+                    let Status::Panic(event) = &ctx.event.status else {
+                        anyhow::bail!("unexpected event status: {:?}", ctx.event.status);
+                    };
+                    for error in [&callback, event] {
+                        anyhow::ensure!(error.is_out_of_energy());
+                        anyhow::ensure!(!error.is_unknown_result());
+                    }
+                    Ok(())
+                };
+                if let Err(error) = check() {
+                    return checked(Err(error));
+                }
+                ctx.reducers
+                    .noop_then(move |ctx, reply| {
+                        checked(match (&ctx.event.reducer, &ctx.event.status, reply) {
+                            (Reducer::Noop, Status::Committed, Ok(Ok(()))) if ctx.connection_id() == connection_id => {
+                                Ok(())
+                            }
+                            other => Err(anyhow::anyhow!("follow-up call failed: {other:?}")),
+                        });
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+    })
+    .await;
+    counter.wait_for_all().await;
 }
 
 async fn exec_event_table(db_name: &str) {

@@ -12,6 +12,7 @@ namespace SpacetimeDB.ClientApi
         ReducerOk Ok,
         SpacetimeDB.Unit OkEmpty,
         System.Collections.Generic.List<byte> Err,
-        string InternalError
+        string InternalError,
+        SpacetimeDB.Unit OutOfEnergy
     )>;
 }

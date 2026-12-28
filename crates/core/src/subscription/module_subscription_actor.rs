@@ -444,22 +444,18 @@ impl ModuleSubscriptions {
         event: &ModuleEvent,
         request_id: u32,
     ) {
-        let error = match &event.status {
-            EventStatus::FailedUser(err) => err.clone(),
-            EventStatus::FailedInternal(err) => err.clone(),
-            EventStatus::OutOfEnergy => "reducer ran out of energy".into(),
-            EventStatus::Committed(_) => {
-                tracing::warn!("Unexpected committed status in reducer failure branch");
-                "reducer failed".into()
-            }
-        };
         let result = match &event.status {
-            EventStatus::FailedUser(_) => ws_v2::ReducerOutcome::Err(
-                bsatn::to_vec(&error)
+            EventStatus::FailedUser(error) => ws_v2::ReducerOutcome::Err(
+                bsatn::to_vec(error)
                     .expect("failed to bsatn encode reducer error")
                     .into(),
             ),
-            _ => ws_v2::ReducerOutcome::InternalError(error.into()),
+            EventStatus::FailedInternal(error) => ws_v2::ReducerOutcome::InternalError(error.as_str().into()),
+            EventStatus::OutOfEnergy => ws_v2::ReducerOutcome::OutOfEnergy,
+            EventStatus::Committed(_) => {
+                tracing::warn!("Unexpected committed status in reducer failure branch");
+                ws_v2::ReducerOutcome::InternalError("reducer failed".into())
+            }
         };
         let message = ws_v2::ReducerResult {
             request_id,
@@ -2804,6 +2800,23 @@ mod tests {
 
     /// Test that a failed v2 subscription is answered with an error message,
     /// and that its query set id is left free to re-use.
+    #[tokio::test]
+    async fn reducer_energy_reaches_the_v2_caller() -> anyhow::Result<()> {
+        let db = relational_db()?;
+        let (sender, mut rx) = v2_client_connection(client_id_from_u8(1), &db);
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db);
+        let mut event = module_event();
+        event.request_id = Some(42);
+        event.status = EventStatus::OutOfEnergy;
+        subs.send_failed_event(Some(sender), &Arc::new(event), None);
+        let Some(OutboundMessage::V2(ws_v2::ServerMessage::ReducerResult(reply))) = rx.recv().await else {
+            panic!("expected a v2 reducer result");
+        };
+        assert_eq!(reply.request_id, 42);
+        assert!(matches!(reply.result, ws_v2::ReducerOutcome::OutOfEnergy));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn subscribe_v2_error() -> anyhow::Result<()> {
         let db = relational_db()?;

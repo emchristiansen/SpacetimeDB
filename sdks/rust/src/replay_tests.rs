@@ -40,6 +40,41 @@ mod native {
     use crate::Table;
     use futures_channel::mpsc;
 
+    #[test]
+    fn reducer_energy_is_a_wire_status_not_a_diagnostic() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (raw_tx, raw_rx) = mpsc::unbounded();
+            let (parsed_tx, mut parsed_rx) = mpsc::unbounded();
+            for result in [
+                v2::ReducerOutcome::OutOfEnergy,
+                v2::ReducerOutcome::InternalError("reducer ran out of energy".into()),
+            ] {
+                let wire = v2::ServerMessage::ReducerResult(v2::ReducerResult {
+                    request_id: 42,
+                    timestamp: Timestamp::UNIX_EPOCH,
+                    result,
+                });
+                let bytes = bsatn::to_vec(&wire).unwrap();
+                raw_tx.unbounded_send(Ok(bsatn::from_slice(&bytes).unwrap())).unwrap();
+            }
+            drop(raw_tx);
+            parse_loop::<RemoteModule>(raw_rx, parsed_tx, None).await;
+            for expected in [true, false] {
+                let Some(ParsedMessage::ReducerResult {
+                    request_id: 42,
+                    result: Err(error),
+                    ..
+                }) = parsed_rx.next().await
+                else {
+                    panic!("expected a reducer failure");
+                };
+                assert_eq!(error.is_out_of_energy(), expected);
+                assert!(!error.is_unknown_result());
+            }
+        });
+    }
+
     fn person(id: u32) -> Vec<u8> {
         bsatn::to_vec(&Person2 {
             person_2_id: id,

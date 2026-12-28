@@ -4,11 +4,12 @@ import {
   ConnectionId,
   Identity,
   InternalError,
+  OutOfEnergyError,
   SenderError,
   Timestamp,
   type Infer,
 } from '../src';
-import { ServerMessage } from '../src/sdk/client_api/types';
+import { ReducerOutcome, ServerMessage } from '../src/sdk/client_api/types';
 import WebsocketTestAdapter from '../src/sdk/websocket_test_adapter';
 import { V2_WS_PROTOCOL, V3_WS_PROTOCOL } from '../src/sdk/websocket_protocols';
 import { decodeClientMessagesV3 } from '../src/sdk/websocket_v3_frames.ts';
@@ -792,6 +793,45 @@ describe('DbConnection', () => {
       'test error'
     );
     expect(insertCalled).toBeFalsy();
+  });
+
+  test('known and generic reducers reject with OutOfEnergyError', async () => {
+    const wsAdapter = new WebsocketTestAdapter();
+    const onConnectPromise = new Deferred<void>();
+    const client = DbConnection.builder()
+      .withUri('ws://127.0.0.1:1234')
+      .withDatabaseName('db')
+      .withWSFn(wsAdapter.openWebSocket)
+      .onConnect(() => {
+        onConnectPromise.resolve();
+      })
+      .build();
+
+    await client['wsPromise'];
+    wsAdapter.acceptConnection();
+    wsAdapter.sendToClient(
+      ServerMessage.InitialConnection({
+        identity: anIdentity,
+        token: 'a-token',
+        connectionId: ConnectionId.random(),
+      })
+    );
+    await onConnectPromise.promise;
+
+    for (const reducer of ['create_player', 'unregistered']) {
+      const pending = client.callReducer(reducer, new Uint8Array());
+      await Promise.resolve();
+      const requestId = getLastCallReducerRequestId(wsAdapter);
+      wsAdapter.sendToClient(
+        ServerMessage.ReducerResult({
+          requestId,
+          timestamp: new Timestamp(0n),
+          result: ReducerOutcome.OutOfEnergy,
+        })
+      );
+      await expect(pending).rejects.toBeInstanceOf(OutOfEnergyError);
+      await expect(pending).rejects.toThrow(reducer);
+    }
   });
 
   test('reducer internal error rejects with InternalError', async () => {

@@ -593,9 +593,21 @@ void UDbConnectionBase::ProcessServerMessage(const FServerMessageType& Message)
 				{
 					ErrorMessage = DecodeReducerErrorMessage(Payload.Result.GetAsErr());
 				}
-				else
+				else if (Payload.Result.IsInternalError())
 				{
 					ErrorMessage = Payload.Result.GetAsInternalError();
+				}
+				else if (Payload.Result.IsOutOfEnergy())
+				{
+					RedEvent.Status = FSpacetimeDBStatus::OutOfEnergy(FSpacetimeDBUnit());
+					ReducerEvent(RedEvent);
+					ReducerEventFailed(RedEvent, TEXT("Reducer ran out of energy"));
+					break;
+				}
+				else
+				{
+					HandleProtocolViolation(TEXT("Unknown reducer outcome"));
+					return;
 				}
 				RedEvent.Status = FSpacetimeDBStatus::Failed(ErrorMessage);
 				ReducerEvent(RedEvent);
