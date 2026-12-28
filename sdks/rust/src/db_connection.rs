@@ -1860,6 +1860,11 @@ async fn parse_loop<M: SpacetimeModule>(
                                 .into(),
                         ),
                     },
+                    ws::v2::ReducerOutcome::OutOfEnergy => ParsedMessage::ReducerResult {
+                        request_id,
+                        timestamp,
+                        result: Err(InternalError::out_of_energy()),
+                    },
                     // If the server returns an `InternalError`, that's a module bug, not an SDK bug,
                     // so report it as a `ParsedMessage::ReducerResult`.
                     ws::v2::ReducerOutcome::InternalError(error_message) => ParsedMessage::ReducerResult {

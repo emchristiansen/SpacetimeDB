@@ -35,11 +35,38 @@ pub enum Error {
 
 #[derive(Debug, Clone)]
 pub struct InternalError {
-    message: String,
+    message: InternalMessage,
     cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
 
+#[derive(Debug, Clone)]
+enum InternalMessage {
+    Diagnostic(String),
+    OutOfEnergy,
+}
+
+impl InternalMessage {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Diagnostic(text) => text,
+            Self::OutOfEnergy => "reducer ran out of energy",
+        }
+    }
+}
+
 impl InternalError {
+    /// True only for a reducer interrupted by the host's energy budget.
+    pub fn is_out_of_energy(&self) -> bool {
+        matches!(self.message, InternalMessage::OutOfEnergy)
+    }
+
+    pub(crate) fn out_of_energy() -> Self {
+        Self {
+            message: InternalMessage::OutOfEnergy,
+            cause: None,
+        }
+    }
+
     /// Whether the operation may have executed before the transport was lost.
     pub fn is_unknown_result(&self) -> bool {
         self.cause
@@ -50,7 +77,7 @@ impl InternalError {
 
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
+            message: InternalMessage::Diagnostic(message.into()),
             cause: None,
         }
     }
@@ -87,7 +114,7 @@ This is often caused by outdated bindings; try re-running `spacetime generate`."
 
 impl std::fmt::Display for InternalError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.message)?;
+        f.write_str(self.message.as_str())?;
         if let Some(cause) = &self.cause {
             write!(f, ": {cause}")?;
         }
@@ -108,7 +135,7 @@ impl std::error::Error for InternalError {
         }
     }
     fn description(&self) -> &str {
-        &self.message
+        self.message.as_str()
     }
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.cause

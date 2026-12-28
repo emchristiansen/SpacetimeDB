@@ -481,6 +481,9 @@ pub enum ReducerOutcome {
     /// The payload is an error message, which is intended for diagnostic purposes only,
     /// and is not intended to have a stable or parseable format.
     InternalError(Box<str>),
+    /// The host interrupted the reducer when its execution budget ran out.
+    /// The transaction did not commit.
+    OutOfEnergy,
 }
 
 #[derive(SpacetimeType, Debug)]
