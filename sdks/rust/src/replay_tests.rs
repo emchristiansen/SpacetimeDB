@@ -92,6 +92,7 @@ mod native {
     fn replay_reconciles_once_and_distinguishes_transaction_deletes() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (send, recv) = mpsc::unbounded();
+        let (pings, _driver, _requests) = crate::ping::new(PingConfig::default());
         let db = build_db_ctx::<RemoteModule>(
             runtime.handle().clone(),
             build_db_ctx_inner(None, None, None, None, None),
@@ -101,6 +102,7 @@ mod native {
             Arc::new(recv.into()),
             None,
             crate::Files::new(&"http://localhost".parse().unwrap(), "test", None).unwrap(),
+            pings,
             None,
             DbConnection::builder()
                 .with_uri("http://localhost")
