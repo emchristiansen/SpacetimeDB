@@ -150,6 +150,7 @@ export const ReducerOutcome = __t.enum('ReducerOutcome', {
   OkEmpty: __t.unit(),
   Err: __t.byteArray(),
   InternalError: __t.string(),
+  OutOfEnergy: __t.unit(),
 });
 export type ReducerOutcome = __Infer<typeof ReducerOutcome>;
 

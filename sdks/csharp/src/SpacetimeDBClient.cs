@@ -596,6 +596,7 @@ namespace SpacetimeDB
                             ReducerOutcome.OkEmpty => Committed,
                             ReducerOutcome.Err(var err) => new Status.Failed(DecodeReducerError(err)),
                             ReducerOutcome.InternalError(var err) => new Status.Failed(err),
+                            ReducerOutcome.OutOfEnergy => new Status.OutOfEnergy(default),
                             _ => new Status.Failed("Unknown reducer result"),
                         };
 

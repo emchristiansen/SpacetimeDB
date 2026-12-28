@@ -504,6 +504,11 @@ mod event_table_tests {
     }
 
     #[test]
+    fn reducer_exhausts_energy() {
+        make_test("reducer-exhausts-energy").run();
+    }
+
+    #[test]
     fn events_dont_persist() {
         make_test("events-dont-persist").run();
     }

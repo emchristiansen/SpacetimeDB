@@ -15,7 +15,8 @@ enum class EReducerOutcomeTag : uint8
     Ok,
     OkEmpty,
     Err,
-    InternalError
+    InternalError,
+    OutOfEnergy
 };
 
 USTRUCT(BlueprintType)
@@ -63,6 +64,14 @@ public:
         return Obj;
     }
 
+    static FReducerOutcomeType OutOfEnergy(const FSpacetimeDBUnit& Value)
+    {
+        FReducerOutcomeType Obj;
+        Obj.Tag = EReducerOutcomeTag::OutOfEnergy;
+        Obj.MessageData.Set<FSpacetimeDBUnit>(Value);
+        return Obj;
+    }
+
     FORCEINLINE bool IsOk() const { return Tag == EReducerOutcomeTag::Ok; }
 
     FORCEINLINE FReducerOkType GetAsOk() const
@@ -95,6 +104,14 @@ public:
         return MessageData.Get<FString>();
     }
 
+    FORCEINLINE bool IsOutOfEnergy() const { return Tag == EReducerOutcomeTag::OutOfEnergy; }
+
+    FORCEINLINE FSpacetimeDBUnit GetAsOutOfEnergy() const
+    {
+        ensureMsgf(IsOutOfEnergy(), TEXT("MessageData does not hold OutOfEnergy!"));
+        return MessageData.Get<FSpacetimeDBUnit>();
+    }
+
     // Inline equality operators
     FORCEINLINE bool operator==(const FReducerOutcomeType& Other) const
     {
@@ -110,6 +127,8 @@ public:
                 return GetAsErr() == Other.GetAsErr();
             case EReducerOutcomeTag::InternalError:
                 return GetAsInternalError() == Other.GetAsInternalError();
+            case EReducerOutcomeTag::OutOfEnergy:
+                return GetAsOutOfEnergy() == Other.GetAsOutOfEnergy();
             default:
                 return false;
         }
@@ -136,6 +155,7 @@ FORCEINLINE uint32 GetTypeHash(const FReducerOutcomeType& ReducerOutcome)
         case EReducerOutcomeTag::OkEmpty: return HashCombine(TagHash, ::GetTypeHash(ReducerOutcome.GetAsOkEmpty()));
         case EReducerOutcomeTag::Err: return HashCombine(TagHash, ::GetTypeHash(ReducerOutcome.GetAsErr()));
         case EReducerOutcomeTag::InternalError: return HashCombine(TagHash, GetTypeHash(ReducerOutcome.GetAsInternalError()));
+        case EReducerOutcomeTag::OutOfEnergy: return HashCombine(TagHash, ::GetTypeHash(ReducerOutcome.GetAsOutOfEnergy()));
         default: return TagHash;
     }
 }
@@ -151,7 +171,8 @@ namespace UE::SpacetimeDB
         Ok, FReducerOkType,
         OkEmpty, FSpacetimeDBUnit,
         Err, TArray<uint8>,
-        InternalError, FString
+        InternalError, FString,
+        OutOfEnergy, FSpacetimeDBUnit
     );
 }
 
@@ -219,6 +240,21 @@ private:
     static FString GetAsInternalError(const FReducerOutcomeType& InValue)
     {
         return InValue.GetAsInternalError();
+    }
+
+    UFUNCTION(BlueprintCallable, Category = "SpacetimeDB|ReducerOutcome")
+    static FReducerOutcomeType OutOfEnergy(const FSpacetimeDBUnit& InValue)
+    {
+        return FReducerOutcomeType::OutOfEnergy(InValue);
+    }
+
+    UFUNCTION(BlueprintPure, Category = "SpacetimeDB|ReducerOutcome")
+    static bool IsOutOfEnergy(const FReducerOutcomeType& InValue) { return InValue.IsOutOfEnergy(); }
+
+    UFUNCTION(BlueprintPure, Category = "SpacetimeDB|ReducerOutcome")
+    static FSpacetimeDBUnit GetAsOutOfEnergy(const FReducerOutcomeType& InValue)
+    {
+        return InValue.GetAsOutOfEnergy();
     }
 
 };

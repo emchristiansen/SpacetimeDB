@@ -69,6 +69,7 @@ import {
   DisconnectedError,
   IdentityChangedError,
   InternalError,
+  OutOfEnergyError,
   SenderError,
   UnknownCallResultError,
 } from '../lib/errors.ts';
@@ -2004,6 +2005,8 @@ export class DbConnectionImpl<RemoteModule extends UntypedRemoteModule>
           reject(new SenderError(errorString));
         } else if (result.tag === 'InternalError') {
           reject(new InternalError(result.value));
+        } else if (result.tag === 'OutOfEnergy') {
+          reject(new OutOfEnergyError(reducerName));
         } else {
           const unreachable: never = result;
           reject(new Error('Unexpected reducer result'));
@@ -2051,6 +2054,8 @@ export class DbConnectionImpl<RemoteModule extends UntypedRemoteModule>
           reject(new SenderError(errorString));
         } else if (result.tag === 'InternalError') {
           reject(new InternalError(result.value));
+        } else if (result.tag === 'OutOfEnergy') {
+          reject(new OutOfEnergyError(reducerName));
         } else {
           const unreachable: never = result;
           reject(new Error('Unexpected reducer result'));

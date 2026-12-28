@@ -25,6 +25,16 @@ export class InternalError extends Error {
   }
 }
 
+/** The host interrupted the reducer before it could commit. */
+export class OutOfEnergyError extends Error {
+  constructor(reducer: string) {
+    super(`The module exhausted its energy budget running ${reducer}`);
+  }
+  get name(): string {
+    return 'OutOfEnergyError';
+  }
+}
+
 /** The call was not sent because the connection was not established. */
 export class DisconnectedError extends Error {
   constructor(message: string = 'Not connected to SpacetimeDB') {
