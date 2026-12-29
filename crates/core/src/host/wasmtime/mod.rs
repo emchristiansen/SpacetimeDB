@@ -32,7 +32,8 @@ type Programs = parking_lot::Mutex<HashMap<Hash, Weak<Compilation>>>;
 struct Compilation {
     hash: Hash,
     programs: Weak<Programs>,
-    engines: Arc<Engines>,
+    // Cranelift retains scratch space in each engine, so unrelated programs must retire independently.
+    engines: OnceCell<Engines>,
     modules: OnceCell<(Prelinked, Prelinked)>,
 }
 
@@ -55,7 +56,6 @@ pub struct WasmtimeRuntime {
     #[cfg(test)]
     compilation_count: std::sync::atomic::AtomicUsize,
     programs: Arc<Programs>,
-    engines: parking_lot::Mutex<Weak<Engines>>,
     runtime: tokio::runtime::Handle,
     schema_cache: Option<std::path::PathBuf>,
     sync_config: wasmtime::Config,
@@ -96,7 +96,6 @@ impl WasmtimeRuntime {
             #[cfg(test)]
             compilation_count: Default::default(),
             programs: Default::default(),
-            engines: parking_lot::Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
             schema_cache: None,
             sync_config: wasmtime_config(data_dir, false),
@@ -115,15 +114,8 @@ impl WasmtimeRuntime {
         runtime
     }
 
-    // Cranelift keeps compilation scratch space in the engine after the module is gone.
-    // Share the linkers across overlapping launches, but let the last module release them.
-    // The configs retain the disk cache across idle periods.
-    fn engines(&self) -> Arc<Engines> {
-        let mut cached = self.engines.lock();
-        if let Some(engines) = cached.upgrade() {
-            return engines;
-        }
-
+    // The runtime keeps the disk cache in its configs across program lifetimes.
+    fn new_engines(&self) -> Engines {
         let sync_engine = Engine::new(&self.sync_config).unwrap();
         let async_engine = self.async_config.as_ref().map(|config| Engine::new(config).unwrap());
         // Launches may run on a worker outside the runtime that owns the epoch ticker.
@@ -151,14 +143,12 @@ impl WasmtimeRuntime {
         let mut async_linker = Box::new(Linker::new(&async_engine));
         WasmtimeAsyncModule::link_imports(&mut async_linker).unwrap();
 
-        let engines = Arc::new(Engines {
+        Engines {
             sync_engine,
             sync_linker,
             async_engine,
             async_linker,
-        });
-        *cached = Arc::downgrade(&engines);
-        engines
+        }
     }
 }
 
@@ -232,7 +222,7 @@ impl WasmtimeRuntime {
         let pending = Arc::new(Compilation {
             hash,
             programs: Arc::downgrade(&self.programs),
-            engines: self.engines(),
+            engines: OnceCell::new(),
             modules: OnceCell::new(),
         });
         programs.insert(hash, Arc::downgrade(&pending));
@@ -248,7 +238,8 @@ impl WasmtimeRuntime {
                 #[cfg(test)]
                 self.compilation_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.compile(&program.engines, program_bytes)
+                let engines = program.engines.get_or_init(|| self.new_engines());
+                self.compile(engines, program_bytes)
             })?
             .clone();
         Ok((
@@ -538,6 +529,12 @@ impl<T> NullableMemOp<T> for Result<T, MemError> {
 mod tests {
     use super::*;
 
+    impl Engines {
+        fn weak(&self) -> [wasmtime::EngineWeak; 2] {
+            [self.sync_engine.weak(), self.async_engine.weak()]
+        }
+    }
+
     // (module (import "spacetime_10.1" "bytes_source_remaining_length" (func (param i32 i32) (result i32))))
     const IMPORTING_MODULE: &[u8] = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\
                      \x02\x30\x01\x0espacetime_10.1\x1dbytes_source_remaining_length\0\0";
@@ -545,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn schema_extraction_links_both_lanes_to_one_compiled_module() -> anyhow::Result<()> {
         let runtime = WasmtimeRuntime::for_schema_extraction(WasmConfig::default(), None);
-        let (main, procedures) = runtime.compile(&runtime.engines(), IMPORTING_MODULE)?;
+        let (main, procedures) = runtime.compile(&runtime.new_engines(), IMPORTING_MODULE)?;
         assert!(wasmtime::Module::same(main.module(), procedures.module()));
         Ok(())
     }
@@ -576,10 +573,14 @@ mod tests {
         assert_eq!(runtime.compilation_count.load(Ordering::Relaxed), 2);
         let first = runtime.programs.lock()[&hash_bytes(wasm)].clone();
         let second = runtime.programs.lock()[&hash_bytes(&other)].clone();
+        let held = first.upgrade().unwrap().engines.get().unwrap().weak();
+        let retired = second.upgrade().unwrap().engines.get().unwrap().weak();
         let (main, procedures) = launch(wasm)?;
         drop(actors);
         assert!(!runtime.programs.lock().contains_key(&hash_bytes(&other)));
         assert!(second.upgrade().is_none());
+        assert!(retired.iter().all(|engine| engine.upgrade().is_none()));
+        assert!(held.iter().all(|engine| engine.upgrade().is_some()));
         assert!(first.upgrade().is_some());
         drop(main);
         let later = launch(wasm)?;
@@ -589,7 +590,7 @@ mod tests {
         drop(later);
         assert!(runtime.programs.lock().is_empty());
         assert!(first.upgrade().is_none());
-        assert!(runtime.engines.lock().upgrade().is_none());
+        assert!(held.iter().all(|engine| engine.upgrade().is_none()));
         drop(launch(wasm)?);
         assert_eq!(runtime.compilation_count.load(Ordering::Relaxed), 3);
         Ok(())
@@ -639,55 +640,40 @@ mod tests {
         runtime.async_config.as_mut().unwrap().cache(Some(async_cache.clone()));
 
         for expected_hits in [0, 1] {
-            let engines = runtime.engines();
-            let prior = Arc::downgrade(&engines);
+            let program = runtime.compilation(spacetimedb_sats::hash::hash_bytes(WASM));
+            let engines = program.engines.get_or_init(|| runtime.new_engines());
+            let prior = engines.weak();
             let sync_module = compile_and_call(&engines.sync_engine)?;
             let async_module = compile_and_call(&engines.async_engine)?;
-            let main = WasmtimeModule::new(
-                engines.sync_linker.instantiate_pre(&sync_module)?,
-                runtime.compilation(spacetimedb_sats::hash::hash_bytes(WASM)),
-            );
-            let procedures = WasmtimeAsyncModule::new(
-                engines.async_linker.instantiate_pre(&async_module)?,
-                runtime.compilation(spacetimedb_sats::hash::hash_bytes(WASM)),
-            );
+            let main = WasmtimeModule::new(engines.sync_linker.instantiate_pre(&sync_module)?, program.clone());
+            let procedures =
+                WasmtimeAsyncModule::new(engines.async_linker.instantiate_pre(&async_module)?, program.clone());
             for cache in [&sync_cache, &async_cache] {
                 assert_eq!(cache.cache_misses(), 1);
                 assert_eq!(cache.cache_hits(), expected_hits);
             }
-            drop((sync_module, async_module, engines, main, procedures));
-            assert!(prior.upgrade().is_none());
+            drop((sync_module, async_module, program, main, procedures));
+            assert!(prior.iter().all(|engine| engine.upgrade().is_none()));
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn engines_are_shared_until_the_last_module_is_released() {
+    async fn engines_are_shared_until_the_last_module_is_released() -> anyhow::Result<()> {
         let runtime = WasmtimeRuntime::new(None, WasmConfig::default());
-        let engines = runtime.engines();
-        let prior = Arc::downgrade(&engines);
-        let empty = b"\0asm\x01\0\0\0";
-        let main = {
-            let module = wasmtime::Module::new(&engines.sync_engine, empty).unwrap();
-            WasmtimeModule::new(
-                engines.sync_linker.instantiate_pre(&module).unwrap(),
-                runtime.compilation(spacetimedb_sats::hash::hash_bytes(empty)),
-            )
-        };
-        let procedures = {
-            let module = wasmtime::Module::new(&engines.async_engine, empty).unwrap();
-            WasmtimeAsyncModule::new(
-                engines.async_linker.instantiate_pre(&module).unwrap(),
-                runtime.compilation(spacetimedb_sats::hash::hash_bytes(empty)),
-            )
-        };
-        drop(engines);
-        assert!(Arc::ptr_eq(&prior.upgrade().unwrap(), &runtime.engines()));
+        let hash = spacetimedb_sats::hash::hash_bytes(IMPORTING_MODULE);
+        let (main, procedures) = runtime.modules(hash, IMPORTING_MODULE)?;
+        let prior = runtime.compilation(hash).engines.get().unwrap().weak();
         drop(main);
-        assert!(Arc::ptr_eq(&prior.upgrade().unwrap(), &runtime.engines()));
+        let current = runtime.compilation(hash);
+        let engines = current.engines.get().unwrap();
+        assert!(Engine::same(&prior[0].upgrade().unwrap(), &engines.sync_engine));
+        assert!(Engine::same(&prior[1].upgrade().unwrap(), &engines.async_engine));
+        drop(current);
         drop(procedures);
-        assert!(prior.upgrade().is_none());
-        let next = runtime.engines();
-        assert!(!prior.ptr_eq(&Arc::downgrade(&next)));
+        assert!(prior.iter().all(|engine| engine.upgrade().is_none()));
+        let _next = runtime.modules(hash, IMPORTING_MODULE)?;
+        assert_eq!(runtime.compilation_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        Ok(())
     }
 }
