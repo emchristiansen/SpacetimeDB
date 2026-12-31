@@ -423,3 +423,72 @@ async fn remote_hardlinks_across_versions_and_skips_existing_objects() -> anyhow
 
     Ok(())
 }
+
+#[test]
+fn compression_reuses_objects_across_rounds() -> anyhow::Result<()> {
+    let bytes = b"shared across snapshots";
+    let offsets = [10, 20, 30];
+    // Recreate the repository for each deletion order to restore each snapshot in isolation.
+    for survivor in offsets {
+        let temp = tempdir()?;
+        let root = SnapshotsPath::from_path_unchecked(temp.path());
+        let repo = SnapshotRepository::open(root.clone(), Identity::ZERO, 7)?;
+        let first = capture(&root, Version::V1, 10, bytes, 10)?;
+        let second = capture(&root, Version::V1, 20, bytes, 20)?;
+        repo.compress_snapshots(&mut CompressionStats::default(), ..20)?;
+        capture(&root, Version::V1, 30, bytes, 30)?;
+
+        let mut stats = CompressionStats::default();
+        repo.compress_snapshots(&mut stats, 20..30)?;
+        assert_eq!(stats.last_compressed, Some(20));
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.objects.hardlinked, 1);
+        assert_eq!(stats.objects.compressed, 1);
+
+        let first = first.into_writable(&root.snapshot_dir(10))?;
+        let second = second.into_writable(&root.snapshot_dir(20))?;
+        for (key, path) in second.object_keys_and_file_paths() {
+            assert!(CompressReader::new(File::open(&path)?)?.is_compressed());
+            match key {
+                ObjectKey::Blob(_) => {
+                    let parent = first.file_path(key);
+                    assert!(parent.is_file());
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let old = fs::metadata(parent)?;
+                        let new = fs::symlink_metadata(path)?;
+                        assert_eq!((old.dev(), old.ino()), (new.dev(), new.ino()));
+                    }
+                }
+                ObjectKey::Page(_) => assert!(!first.file_path(key).exists()),
+            }
+        }
+
+        for offset in offsets {
+            if offset != survivor {
+                fs::remove_dir_all(root.snapshot_dir(offset))?;
+            }
+        }
+        assert_restored(&root, survivor, bytes, survivor)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn compression_without_a_retained_parent_writes_all_objects() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let root = SnapshotsPath::from_path_unchecked(temp.path());
+    let repo = SnapshotRepository::open(root.clone(), Identity::ZERO, 7)?;
+    let bytes = b"shared across snapshots";
+    capture(&root, Version::V1, 10, bytes, 10)?;
+    capture(&root, Version::V1, 20, bytes, 20)?;
+    repo.compress_snapshots(&mut CompressionStats::default(), ..20)?;
+    fs::remove_dir_all(root.snapshot_dir(10))?;
+
+    let mut stats = CompressionStats::default();
+    repo.compress_snapshots(&mut stats, 20..30)?;
+    assert_eq!(stats.objects.hardlinked, 0);
+    assert_eq!(stats.objects.compressed, 2);
+    assert_restored(&root, 20, bytes, 20)
+}

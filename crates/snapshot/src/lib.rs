@@ -46,7 +46,7 @@ use spacetimedb_table::{blob_store::BlobHash, page::Page, page_pool::PagePool, t
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
-use std::ops::{Range, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{
@@ -1419,14 +1419,26 @@ impl SnapshotRepository {
         stats: &mut CompressionStats,
         range: impl RangeBounds<TxOffset>,
     ) -> Result<(), SnapshotError> {
-        let mut snapshots = self
-            .all_snapshots()?
-            .filter(|offset| range.contains(offset))
-            .map(|offset| (offset, self.snapshot_dir_path(offset)))
-            .collect::<Vec<_>>();
+        // The first snapshot in a new round can reuse objects from the preceding round.
+        // Find its parent in the same listing without including it in the compression stats.
+        let before = match range.start_bound() {
+            Bound::Included(&start) => start.checked_sub(1),
+            Bound::Excluded(&start) => Some(start),
+            Bound::Unbounded => None,
+        };
+        let mut parent = None;
+        let mut snapshots = Vec::new();
+        for offset in self.all_snapshots()? {
+            if before.is_some_and(|last| offset <= last) {
+                parent = parent.max(Some(offset));
+            } else if range.contains(&offset) {
+                snapshots.push((offset, self.snapshot_dir_path(offset)));
+            }
+        }
         snapshots.sort_by_key(|&(offset, _)| offset);
 
-        let mut previous = None;
+        let parent = parent.map(|offset| (offset, self.snapshot_dir_path(offset)));
+        let mut previous = parent.as_ref();
         for current in &snapshots {
             let start = Instant::now();
             let object_stats = Self::compress_snapshot(previous, current)?;
