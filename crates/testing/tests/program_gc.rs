@@ -1,0 +1,152 @@
+use bytes::Bytes;
+use spacetimedb::config::{CertificateAuthority, ModuleHttpConfig, V8Config, WasmConfig};
+use spacetimedb::db;
+use spacetimedb::db::persistence::DurabilityConfig;
+use spacetimedb::host::DiskStorage;
+use spacetimedb::messages::control_db::HostType;
+use spacetimedb::util::jobs::JobCores;
+use spacetimedb_client_api::routes::subscribe::WebSocketOptions;
+use spacetimedb_client_api::{
+    ControlStateReadAccess as _, ControlStateWriteAccess as _, DatabaseDef, NodeDelegate as _,
+};
+use spacetimedb_lib::{hash_bytes, Identity};
+use spacetimedb_paths::cli::{PrivKeyPath, PubKeyPath};
+use spacetimedb_paths::standalone::StandaloneDataDirExt;
+use spacetimedb_paths::{server::ServerDataDir, FromPathUnchecked};
+use spacetimedb_schema::auto_migrate::MigrationPolicy;
+use spacetimedb_standalone::{StandaloneEnv, StandaloneOptions};
+use spacetimedb_testing::modules::{start_runtime, CompilationMode, CompiledModule};
+use std::fs;
+use std::sync::Arc;
+
+async fn publish(env: &StandaloneEnv, id: Identity, program_bytes: Bytes) -> anyhow::Result<()> {
+    let spec = DatabaseDef {
+        database_identity: id,
+        program_bytes,
+        num_replicas: None,
+        host_type: HostType::Wasm,
+        parent: None,
+        organization: None,
+    };
+    if let Some(result) = env
+        .publish_database(&Identity::ZERO, spec, MigrationPolicy::Compatible, Default::default())
+        .await?
+    {
+        assert!(result.was_successful(), "{result:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn program_gc() -> anyhow::Result<()> {
+    let a = CompiledModule::compile("recovery-test", CompilationMode::Debug).program_bytes();
+    let mut b = a.to_vec();
+    b.extend_from_slice(&[0, 1, 0]); // empty custom section
+    let b = Bytes::from(b);
+    start_runtime().block_on(async move {
+        let temp = tempfile::tempdir()?;
+        let keys = temp.path().join("keys");
+        std::fs::create_dir(&keys)?;
+        let ca = CertificateAuthority {
+            jwt_pub_key_path: PubKeyPath(keys.join("public")),
+            jwt_priv_key_path: PrivKeyPath(keys.join("private")),
+        };
+        let data_dir = Arc::new(ServerDataDir::from_path_unchecked(temp.path().join("data")));
+        data_dir.create()?;
+        let config = StandaloneOptions {
+            db_config: db::Config {
+                storage: db::Storage::Disk,
+                page_pool_max_size: None,
+            },
+            durability: DurabilityConfig::default(),
+            file_store: Default::default(),
+            websocket: WebSocketOptions::default(),
+            module_http: ModuleHttpConfig::default(),
+            wasm: WasmConfig::default(),
+            v8: V8Config::default(),
+        };
+        let start = || StandaloneEnv::init(config.clone(), &ca, data_dir.clone(), JobCores::without_pinned_cores());
+        let env = start().await?;
+        env.configure_idc(0)?;
+        let store = DiskStorage::new(data_dir.program_bytes().0).await?;
+        let cache = |bytes: &Bytes| {
+            data_dir
+                .wasmtime_cache()
+                .0
+                .join("programs")
+                .join(hash_bytes(bytes).to_string())
+        };
+        let check = async |bytes: &Bytes, present: bool| -> anyhow::Result<()> {
+            let stored = store.get(&hash_bytes(bytes)).await?;
+            if present {
+                assert_eq!(stored.as_deref(), Some(bytes.as_ref()));
+                let mut files = Vec::new();
+                for compiler in fs::read_dir(cache(bytes).join("modules"))? {
+                    for file in fs::read_dir(compiler?.path())? {
+                        let file = file?;
+                        if file.file_type()?.is_file() && file.path().extension().is_none() {
+                            files.push(file.path());
+                        }
+                    }
+                }
+                assert!(!files.is_empty());
+            } else {
+                assert!(stored.is_none());
+                assert!(!cache(bytes).try_exists()?);
+            }
+            Ok(())
+        };
+        let [first, second, third] = [1, 2, 3].map(|n| Identity::from_byte_array([n; 32]));
+        publish(&env, first, a.clone()).await?;
+        publish(&env, second, b.clone()).await?;
+        env.delete_database(&Identity::ZERO, &first).await?;
+        check(&a, false).await?;
+        check(&b, true).await?;
+
+        publish(&env, first, b.clone()).await?;
+        env.delete_database(&Identity::ZERO, &second).await?;
+        check(&b, true).await?;
+        tokio::try_join!(
+            env.delete_database(&Identity::ZERO, &first),
+            publish(&env, third, b.clone())
+        )?;
+        check(&b, true).await?;
+
+        // The committed hash now differs from the bootstrap binding.
+        publish(&env, third, a.clone()).await?;
+        store.put(&a).await?;
+        let id = env.get_database_by_identity(&third).await?.unwrap().id;
+        let module = env.leader(id).await?.module().await?;
+        module.exit().await;
+        module.relational_db().shutdown().await;
+        drop(module);
+        drop(env);
+
+        // An in-memory start sees empty history for the disk replica. Its
+        // bootstrap is B, but the disk commit still needs A and its cache.
+        let mut memory = config.clone();
+        memory.db_config.storage = db::Storage::Memory;
+        let env = StandaloneEnv::init(memory, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
+        check(&a, true).await?;
+        check(&b, true).await?;
+        env.configure_idc(0)?;
+        publish(&env, first, b.clone()).await?;
+        env.delete_database(&Identity::ZERO, &first).await?;
+        check(&a, true).await?;
+        drop(env);
+
+        let orphan = Bytes::from_static(b"orphan");
+        store.put(&orphan).await?;
+        fs::create_dir_all(cache(&orphan))?;
+        fs::write(cache(&orphan).join("unused"), b"stale")?;
+        let env = start().await?;
+        env.configure_idc(0)?;
+        check(&orphan, false).await?;
+        check(&a, true).await?;
+        check(&b, true).await?;
+        env.delete_database(&Identity::ZERO, &third).await?;
+        check(&a, false).await?;
+        check(&b, false).await?;
+        Ok(())
+    })
+}

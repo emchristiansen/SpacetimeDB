@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use spacetimedb_lib::{hash_bytes, Hash};
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -78,5 +80,65 @@ impl DiskStorage {
 impl ExternalStorage for DiskStorage {
     async fn lookup(&self, program_hash: Hash) -> anyhow::Result<Option<Box<[u8]>>> {
         self.get(&program_hash).await.map_err(Into::into)
+    }
+}
+
+impl DiskStorage {
+    /// The standalone collector holds publication and migration off through this sweep.
+    pub fn retain_programs(
+        &self,
+        live: &HashSet<Hash>,
+        cache: &Path,
+        legacy: Option<HashMap<Hash, Box<[u8]>>>,
+    ) -> anyhow::Result<()> {
+        use super::wasmtime::program_cache;
+        use std::fs;
+        let migration = if let Some(programs) = legacy {
+            let migration = program_cache::LegacyCache::open(cache)?;
+            if let Some(old) = &migration {
+                for hash in live {
+                    if let Some(bytes) = programs.get(hash) {
+                        old.relocate(*hash, bytes)?;
+                    } else {
+                        old.relocate(*hash, &fs::read(self.object_path(hash))?)?;
+                    }
+                }
+            }
+            migration
+        } else {
+            None
+        };
+        for shard in fs::read_dir(&self.base)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() || shard.file_name().len() != 2 {
+                continue;
+            }
+            for object in fs::read_dir(shard.path())? {
+                let object = object?;
+                if !object.file_type()?.is_file() {
+                    continue;
+                }
+                let mut name = shard.file_name();
+                name.push(object.file_name());
+                let Some(hash) = name.to_str().and_then(|s| Hash::from_hex(s).ok()) else {
+                    continue;
+                };
+                if live.contains(&hash) || object.path() != self.object_path(&hash) {
+                    continue;
+                }
+                // Claim matching legacy artifacts before losing the bytes
+                // needed to identify them. Process one disk object at a time.
+                if let Some(old) = &migration {
+                    old.relocate(hash, &fs::read(object.path())?)?;
+                }
+                fs::remove_file(object.path())?;
+            }
+        }
+        if let Some(old) = migration {
+            old.finish()?;
+        }
+        // A crash can leave only the compiled artifact. Sweep its namespace independently.
+        program_cache::retain(cache, live)?;
+        Ok(())
     }
 }
