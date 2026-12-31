@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use spacetimedb_lib::{hash_bytes, Hash};
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -78,5 +80,51 @@ impl DiskStorage {
 impl ExternalStorage for DiskStorage {
     async fn lookup(&self, program_hash: Hash) -> anyhow::Result<Option<Box<[u8]>>> {
         self.get(&program_hash).await.map_err(Into::into)
+    }
+}
+
+impl DiskStorage {
+    /// The standalone collector holds publication and migration off through this sweep.
+    pub fn retain_programs(
+        &self,
+        live: &HashSet<Hash>,
+        cache: &Path,
+        legacy: Option<HashMap<Hash, Box<[u8]>>>,
+    ) -> anyhow::Result<()> {
+        use super::wasmtime::program_cache;
+        use std::fs;
+        if let Some(mut programs) = legacy {
+            for &hash in live {
+                if let std::collections::hash_map::Entry::Vacant(slot) = programs.entry(hash) {
+                    let bytes = fs::read(self.object_path(&hash))?;
+                    anyhow::ensure!(hash_bytes(&bytes) == hash, "invalid stored program {hash}");
+                    slot.insert(bytes.into_boxed_slice());
+                }
+            }
+            program_cache::migrate(cache, &programs)?;
+        }
+        for shard in fs::read_dir(&self.base)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() || shard.file_name().len() != 2 {
+                continue;
+            }
+            for object in fs::read_dir(shard.path())? {
+                let object = object?;
+                if !object.file_type()?.is_file() {
+                    continue;
+                }
+                let mut name = shard.file_name();
+                name.push(object.file_name());
+                let Some(hash) = name.to_str().and_then(|s| Hash::from_hex(s).ok()) else {
+                    continue;
+                };
+                if !live.contains(&hash) && object.path() == self.object_path(&hash) {
+                    fs::remove_file(object.path())?;
+                }
+            }
+        }
+        // A crash can leave only the compiled artifact. Sweep its namespace independently.
+        program_cache::retain(cache, live)?;
+        Ok(())
     }
 }

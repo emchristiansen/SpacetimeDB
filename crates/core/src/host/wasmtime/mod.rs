@@ -20,6 +20,7 @@ pub use wasmtime_module::{WasmtimeAsyncModule, WasmtimeInstance, WasmtimeModule}
 
 #[cfg(unix)]
 mod pooling_stack_creator;
+pub(crate) mod program_cache;
 #[cfg(unix)]
 mod schema_cache;
 mod wasm_instance_env;
@@ -57,6 +58,7 @@ pub struct WasmtimeRuntime {
     compilation_count: std::sync::atomic::AtomicUsize,
     programs: Arc<Programs>,
     runtime: tokio::runtime::Handle,
+    program_cache: Option<std::path::PathBuf>,
     schema_cache: Option<std::path::PathBuf>,
     sync_config: wasmtime::Config,
     async_config: Option<wasmtime::Config>,
@@ -97,9 +99,10 @@ impl WasmtimeRuntime {
             compilation_count: Default::default(),
             programs: Default::default(),
             runtime: tokio::runtime::Handle::current(),
+            program_cache: data_dir.map(|dir| dir.wasmtime_cache().0),
             schema_cache: None,
-            sync_config: wasmtime_config(data_dir, false),
-            async_config: Some(wasmtime_config(data_dir, true)),
+            sync_config: wasmtime_config(false),
+            async_config: Some(wasmtime_config(true)),
             config,
         }
     }
@@ -114,10 +117,30 @@ impl WasmtimeRuntime {
         runtime
     }
 
-    // The runtime keeps the disk cache in its configs across program lifetimes.
-    fn new_engines(&self) -> Engines {
-        let sync_engine = Engine::new(&self.sync_config).unwrap();
-        let async_engine = self.async_config.as_ref().map(|config| Engine::new(config).unwrap());
+    fn new_engines(&self, hash: Hash) -> Engines {
+        let cache = self.program_cache.as_ref().and_then(|root| {
+            let mut config = wasmtime::CacheConfig::new();
+            // Only program reachability retires a cache. Wasmtime 48 multiplies each
+            // limit by the deletion percentage even when no quota has been exceeded.
+            config
+                .with_directory(program_cache::directory(root, hash))
+                .with_file_count_soft_limit(u64::MAX)
+                .with_files_total_size_soft_limit(u64::MAX)
+                .with_file_count_limit_percent_if_deleting(1)
+                .with_files_total_size_limit_percent_if_deleting(1);
+            wasmtime::Cache::new(config)
+                .inspect_err(|e| tracing::warn!("failed to set up wasmtime cache: {e:#}"))
+                .ok()
+        });
+        let engine = |config: &wasmtime::Config| {
+            let mut config = config.clone();
+            if let Some(cache) = &cache {
+                config.cache(Some(cache.clone()));
+            }
+            Engine::new(&config).unwrap()
+        };
+        let sync_engine = engine(&self.sync_config);
+        let async_engine = self.async_config.as_ref().map(engine);
         // Launches may run on a worker outside the runtime that owns the epoch ticker.
         let _guard = self.runtime.enter();
         let weak_sync_engine = sync_engine.weak();
@@ -152,7 +175,7 @@ impl WasmtimeRuntime {
     }
 }
 
-fn wasmtime_config(data_dir: Option<&ServerDataDir>, async_support: bool) -> wasmtime::Config {
+fn wasmtime_config(async_support: bool) -> wasmtime::Config {
     let mut config = wasmtime::Config::new();
     config
         .cranelift_opt_level(wasmtime::OptLevel::Speed)
@@ -178,20 +201,6 @@ fn wasmtime_config(data_dir: Option<&ServerDataDir>, async_support: bool) -> was
     // but this is good enough for now.
     #[cfg(feature = "perfmap")]
     config.profiler(wasmtime::ProfilingStrategy::PerfMap);
-
-    if let Some(data_dir) = data_dir {
-        let mut cache_config = wasmtime::CacheConfig::new();
-        cache_config.with_directory(data_dir.wasmtime_cache().0);
-        match wasmtime::Cache::new(cache_config) {
-            Ok(cache) => {
-                config.cache(Some(cache));
-            }
-            Err(e) => {
-                // caching is just an optimization, so if it fails, just log and continue
-                tracing::warn!("failed to set up wasmtime cache: {e:#}")
-            }
-        }
-    }
 
     config
 }
@@ -238,7 +247,7 @@ impl WasmtimeRuntime {
                 #[cfg(test)]
                 self.compilation_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let engines = program.engines.get_or_init(|| self.new_engines());
+                let engines = program.engines.get_or_init(|| self.new_engines(hash));
                 self.compile(engines, program_bytes)
             })?
             .clone();
@@ -542,7 +551,7 @@ mod tests {
     #[tokio::test]
     async fn schema_extraction_links_both_lanes_to_one_compiled_module() -> anyhow::Result<()> {
         let runtime = WasmtimeRuntime::for_schema_extraction(WasmConfig::default(), None);
-        let (main, procedures) = runtime.compile(&runtime.new_engines(), IMPORTING_MODULE)?;
+        let (main, procedures) = runtime.compile(&runtime.new_engines(Hash::ZERO), IMPORTING_MODULE)?;
         assert!(wasmtime::Module::same(main.module(), procedures.module()));
         Ok(())
     }
@@ -641,7 +650,7 @@ mod tests {
 
         for expected_hits in [0, 1] {
             let program = runtime.compilation(spacetimedb_sats::hash::hash_bytes(WASM));
-            let engines = program.engines.get_or_init(|| runtime.new_engines());
+            let engines = program.engines.get_or_init(|| runtime.new_engines(program.hash));
             let prior = engines.weak();
             let sync_module = compile_and_call(&engines.sync_engine)?;
             let async_module = compile_and_call(&engines.async_engine)?;

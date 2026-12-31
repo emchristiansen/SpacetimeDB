@@ -893,6 +893,20 @@ impl HostController {
         Ok(res)
     }
 
+    /// Read the committed program without activating a cold module or running recovery.
+    /// The same host lock serializes this read with detached publication tasks.
+    pub async fn committed_program(&self, database: &Database, replica_id: u64) -> anyhow::Result<Option<Program>> {
+        let guard = self.acquire_write_lock(replica_id).await?;
+        if let Some(host) = guard.as_ref() {
+            return Ok(host.replica_ctx.relational_db().program()?);
+        }
+        self.check_replica(replica_id).await?;
+        let (db, _) = self.open_database(database, replica_id, None).await?;
+        let program = db.program();
+        db.shutdown().await;
+        Ok(program?)
+    }
+
     /// A preflight must not consume the pending reopen or depend on its success.
     async fn migration_source(&self, database: Database, replica_id: u64) -> anyhow::Result<(Hash, Arc<ModuleDef>)> {
         let guard = self

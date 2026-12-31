@@ -1,5 +1,6 @@
 mod control_db;
 mod database_lifecycle;
+mod program_gc;
 pub mod subcommands;
 pub mod util;
 pub mod version;
@@ -83,6 +84,7 @@ pub struct StandaloneEnv {
     lifecycle: Arc<database_lifecycle::DatabaseLifecycle>,
     rejection_gate: Arc<std::sync::RwLock<()>>,
     program_store: Arc<DiskStorage>,
+    program_gc: Arc<program_gc::ProgramGc>,
     host_controller: HostController,
     client_actor_index: ClientActorIndex,
     metrics_registry: prometheus::Registry,
@@ -137,6 +139,10 @@ impl StandaloneEnv {
             anyhow::ensure!(!launches.is_resetting(id), "replica {id} is being reset");
             Ok(replicas.get_replica_by_id(id)?.is_some())
         });
+        let program_gc = Arc::new(program_gc::ProgramGc::default());
+        if let Err(error) = program_gc.collect(&control_db, &host_controller, &program_store).await {
+            log::warn!("skipping incomplete startup program collection: {error:#}");
+        }
         let client_actor_index = ClientActorIndex::new();
         let jwt_keys = certs.get_or_create_keys()?;
 
@@ -155,6 +161,7 @@ impl StandaloneEnv {
             lifecycle,
             rejection_gate: Arc::default(),
             program_store,
+            program_gc,
             host_controller,
             client_actor_index,
             metrics_registry,
@@ -355,6 +362,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         environment: EnvironmentUpdate,
     ) -> anyhow::Result<Option<UpdateDatabaseResult>> {
         let _reservation = self.lifecycle.reserve(spec.database_identity).await;
+        let _programs = self.program_gc.gate.read().await;
         let existing_db = self.control_db.get_database_by_identity(&spec.database_identity)?;
 
         // standalone does not support replication.
@@ -413,6 +421,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                     .control_db
                     .get_leader_replica_by_database(database_id)
                     .ok_or(GetLeaderHostError::NoSuchReplica)?;
+                self.program_gc.updating(replica.id);
                 let leader = Host::new(replica.id, self.host_controller.clone());
                 let update_result = leader
                     .update(
@@ -438,6 +447,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         spec: spacetimedb_client_api::DatabaseDef,
         style: PrettyPrintStyle,
     ) -> anyhow::Result<MigratePlanResult> {
+        let _programs = self.program_gc.gate.read().await;
         let existing_db = self.control_db.get_database_by_identity(&spec.database_identity)?;
 
         match existing_db {
@@ -465,6 +475,9 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
 
     async fn delete_database(&self, caller_identity: &Identity, database_identity: &Identity) -> anyhow::Result<()> {
         let reservation = self.lifecycle.reserve(*database_identity).await;
+        let gc = self.program_gc.clone();
+        let programs = gc.gate.clone().read_owned().await;
+        let storage = self.program_store.clone();
         let Some(database) = self.control_db.get_database_by_identity(database_identity)? else {
             return Ok(());
         };
@@ -494,7 +507,9 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                 removal = removal
                     .and(Self::remove_retired_replica(replica.id, controller.data_dir.replica(replica.id)).await);
             }
-            removal
+            drop(programs);
+            let collected = gc.collect(&control_db, &controller, &storage).await;
+            removal.and(collected)
         });
         tokio::time::timeout(Duration::from_secs(60), retirement)
             .await
@@ -508,6 +523,7 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
         environment: EnvironmentMap,
     ) -> anyhow::Result<()> {
         let _reservation = self.lifecycle.reserve(spec.database_identity).await;
+        let _programs = self.program_gc.gate.read().await;
         let previous = self
             .control_db
             .get_database_by_identity(&spec.database_identity)?
