@@ -139,8 +139,16 @@ impl StandaloneEnv {
             anyhow::ensure!(!launches.is_resetting(id), "replica {id} is being reset");
             Ok(replicas.get_replica_by_id(id)?.is_some())
         });
-        let program_gc = Arc::new(program_gc::ProgramGc::default());
-        if let Err(error) = program_gc.collect(&control_db, &host_controller, &program_store).await {
+        let program_gc = Arc::new(program_gc::ProgramGc::new(config.db_config.storage));
+        if let Err(error) = program_gc
+            .collect(
+                program_gc::Collection::Startup,
+                &control_db,
+                &host_controller,
+                &program_store,
+            )
+            .await
+        {
             log::warn!("skipping incomplete startup program collection: {error:#}");
         }
         let client_actor_index = ClientActorIndex::new();
@@ -508,7 +516,9 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                     .and(Self::remove_retired_replica(replica.id, controller.data_dir.replica(replica.id)).await);
             }
             drop(programs);
-            let collected = gc.collect(&control_db, &controller, &storage).await;
+            let collected = gc
+                .collect(program_gc::Collection::Retirement, &control_db, &controller, &storage)
+                .await;
             removal.and(collected)
         });
         tokio::time::timeout(Duration::from_secs(60), retirement)
@@ -891,7 +901,7 @@ mod tests {
         let root = tempdir.path().join("data");
         let data_dir = Arc::new(ServerDataDir::from_path_unchecked(root));
 
-        fs::create_dir(&keys)?;
+        fs::create_dir_all(&keys)?;
         data_dir.create()?;
 
         let pub_key = PubKeyPath(keys.join("public"));
@@ -962,6 +972,28 @@ mod tests {
         let dir = data_dir.replica(replica.id);
         assert!(dir.commit_log().0.is_dir());
         Ok((env, host.module, replica.id, dir))
+    }
+
+    #[tokio::test]
+    async fn interrupted_delete_preserves_the_unmatched_replica_program() -> Result<()> {
+        let temp = TempDir::new()?;
+        let (env, host, replica, _) = live_replica(&temp).await?;
+        let program = host.relational_db().program()?.unwrap();
+        let database = env.control_db.get_replica_by_id(replica)?.unwrap().database_id;
+        host.exit().await;
+        host.relational_db().shutdown().await;
+        drop(host);
+
+        // Simulate a crash after the database deletion was flushed but before
+        // the retirement task removed its replica row.
+        assert_eq!(env.control_db.delete_database(database)?, Some(database));
+        drop(env);
+        let (mut config, ca, data_dir) = test_config(&temp)?;
+        config.db_config.storage = Storage::Disk;
+        let restarted = StandaloneEnv::init(config, &ca, data_dir, JobCores::without_pinned_cores()).await?;
+        assert!(restarted.control_db.get_replica_by_id(replica)?.is_some());
+        assert_eq!(restarted.program_store.get(&program.hash).await?, Some(program.bytes));
+        Ok(())
     }
 
     #[tokio::test]

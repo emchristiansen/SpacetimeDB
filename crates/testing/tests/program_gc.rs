@@ -122,6 +122,19 @@ fn program_gc() -> anyhow::Result<()> {
         drop(module);
         drop(env);
 
+        // An in-memory start sees empty history for the disk replica. Its
+        // bootstrap is B, but the disk commit still needs A and its cache.
+        let mut memory = config.clone();
+        memory.db_config.storage = db::Storage::Memory;
+        let env = StandaloneEnv::init(memory, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
+        check(&a, true).await?;
+        check(&b, true).await?;
+        env.configure_idc(0)?;
+        publish(&env, first, b.clone()).await?;
+        env.delete_database(&Identity::ZERO, &first).await?;
+        check(&a, true).await?;
+        drop(env);
+
         let orphan = Bytes::from_static(b"orphan");
         store.put(&orphan).await?;
         fs::create_dir_all(cache(&orphan))?;

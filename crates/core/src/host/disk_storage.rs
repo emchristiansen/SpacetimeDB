@@ -93,16 +93,21 @@ impl DiskStorage {
     ) -> anyhow::Result<()> {
         use super::wasmtime::program_cache;
         use std::fs;
-        if let Some(mut programs) = legacy {
-            for &hash in live {
-                if let std::collections::hash_map::Entry::Vacant(slot) = programs.entry(hash) {
-                    let bytes = fs::read(self.object_path(&hash))?;
-                    anyhow::ensure!(hash_bytes(&bytes) == hash, "invalid stored program {hash}");
-                    slot.insert(bytes.into_boxed_slice());
+        let migration = if let Some(programs) = legacy {
+            let migration = program_cache::LegacyCache::open(cache)?;
+            if let Some(old) = &migration {
+                for hash in live {
+                    if let Some(bytes) = programs.get(hash) {
+                        old.relocate(*hash, bytes)?;
+                    } else {
+                        old.relocate(*hash, &fs::read(self.object_path(hash))?)?;
+                    }
                 }
             }
-            program_cache::migrate(cache, &programs)?;
-        }
+            migration
+        } else {
+            None
+        };
         for shard in fs::read_dir(&self.base)? {
             let shard = shard?;
             if !shard.file_type()?.is_dir() || shard.file_name().len() != 2 {
@@ -118,10 +123,19 @@ impl DiskStorage {
                 let Some(hash) = name.to_str().and_then(|s| Hash::from_hex(s).ok()) else {
                     continue;
                 };
-                if !live.contains(&hash) && object.path() == self.object_path(&hash) {
-                    fs::remove_file(object.path())?;
+                if live.contains(&hash) || object.path() != self.object_path(&hash) {
+                    continue;
                 }
+                // Claim matching legacy artifacts before losing the bytes
+                // needed to identify them. Process one disk object at a time.
+                if let Some(old) = &migration {
+                    old.relocate(hash, &fs::read(object.path())?)?;
+                }
+                fs::remove_file(object.path())?;
             }
+        }
+        if let Some(old) = migration {
+            old.finish()?;
         }
         // A crash can leave only the compiled artifact. Sweep its namespace independently.
         program_cache::retain(cache, live)?;
