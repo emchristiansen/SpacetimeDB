@@ -168,7 +168,7 @@ impl StandaloneEnv {
         }))
     }
 
-    /// Run after binding the listener. Cold replay must not delay HTTP startup.
+    /// Run after the HTTP server answers its readiness request.
     pub async fn collect_startup_programs(self: Arc<Self>) {
         if let Err(error) = self
             .program_gc
@@ -977,6 +977,72 @@ mod tests {
         let dir = data_dir.replica(replica.id);
         assert!(dir.commit_log().0.is_dir());
         Ok((env, host.module, replica.id, dir))
+    }
+
+    #[tokio::test]
+    async fn startup_sweep_distinguishes_empty_and_unreadable_replicas() -> Result<()> {
+        let temp = TempDir::new()?;
+        let (mut config, ca, data_dir) = test_config(&temp)?;
+        config.db_config.storage = Storage::Disk;
+        let env = StandaloneEnv::init(config, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
+        let orphan = env.program_store.put(b"unreferenced").await?;
+        let wasm = b"\0asm\x01\0\0\0";
+        let bootstrap = env.program_store.put(wasm).await?;
+        let database = Database {
+            id: 0,
+            database_identity: Identity::ZERO,
+            owner_identity: Identity::ZERO,
+            host_type: HostType::Wasm,
+            initial_program: bootstrap,
+            bootstrap_generation: 0,
+        };
+        let (database, replica) =
+            env.control_db
+                .upsert_database_with_environment(database, None, EnvironmentMap::default(), &[])?;
+
+        // Compiling an empty Wasm module populates the real cache before ABI validation rejects it.
+        let program = Program::from_bytes(HostType::Wasm.into(), &wasm[..]);
+        assert!(env
+            .host_controller
+            .check_module_validity_with_environment(database, program, Default::default(),)
+            .await
+            .is_err());
+        let root = data_dir.wasmtime_cache().0;
+        let modules = root.join("programs").join(bootstrap.to_string()).join("modules");
+        let legacy = root.join("modules");
+        fs::rename(&modules, &legacy)?;
+        let mut artifacts = Vec::new();
+        for compiler in fs::read_dir(&legacy)? {
+            let compiler = compiler?;
+            for file in fs::read_dir(compiler.path())? {
+                let file = file?;
+                if file.file_type()?.is_file() && file.path().extension().is_none() {
+                    artifacts.push((compiler.file_name(), file.file_name(), fs::read(file.path())?));
+                }
+            }
+        }
+        assert!(!artifacts.is_empty());
+
+        // A file in place of the log directory makes inspection fail even when run as root.
+        let dir = data_dir.replica(replica.id);
+        fs::create_dir_all(&dir)?;
+        let log = dir.commit_log();
+        fs::write(&log, b"unreadable as a commit log")?;
+        env.clone().collect_startup_programs().await;
+        assert!(env.program_store.get(&orphan).await?.is_some());
+        assert!(legacy.is_dir());
+        assert!(!modules.exists());
+
+        fs::remove_file(&log)?;
+        fs::create_dir(&log)?;
+        env.clone().collect_startup_programs().await;
+        assert!(env.program_store.get(&orphan).await?.is_none());
+        assert_eq!(env.program_store.get(&bootstrap).await?.as_deref(), Some(&wasm[..]));
+        for (compiler, name, bytes) in artifacts {
+            assert!(!legacy.join(&compiler).join(&name).exists());
+            assert_eq!(fs::read(modules.join(compiler).join(name))?, bytes);
+        }
+        Ok(())
     }
 
     #[tokio::test]

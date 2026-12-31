@@ -77,13 +77,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     enable_background_purging();
 
-    // take_hook() returns the default hook in case when a custom one is not set
-    let orig_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |panic_info| {
-        // invoke the default handler and exit the process
-        orig_hook(panic_info);
-        process::exit(1);
-    }));
+    install_panic_hook();
 
     let cores = startup::pin_threads();
 
@@ -109,4 +103,84 @@ fn main() -> anyhow::Result<()> {
 fn idle_arenas_have_background_purging() {
     enable_background_purging();
     assert!(tikv_jemalloc_ctl::background_thread::read().unwrap());
+}
+
+fn install_panic_hook() {
+    // take_hook() returns the default hook in case when a custom one is not set
+    let orig_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |panic_info| {
+        orig_hook(panic_info);
+        if !spacetimedb::host::program_inspection::in_startup_sweep() {
+            process::exit(1);
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use spacetimedb::host::program_inspection;
+    use spacetimedb_standalone::subcommands::start::serve_http;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn startup_sweep_panics() {
+        const CASE: &str = "SPACETIMEDB_TEST_SWEEP_PANIC";
+        let Ok(case) = std::env::var(CASE) else {
+            // The real hook exits the process, so never install it in the parent test harness.
+            for (case, expected) in [("async", 0), ("blocking", 0), ("unrelated", 1)] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "tests::startup_sweep_panics", "--nocapture"])
+                    .env(CASE, case)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(expected), "{case}: {stderr}");
+                assert!(stderr.contains(&format!("panic in {case}")), "{case}: {stderr}");
+            }
+            return;
+        };
+
+        super::install_panic_hook();
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+                let addr = (std::net::Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+                let app = axum::Router::new().route("/v1/ping", axum::routing::get(|| async {}));
+                let (stop, shutdown) = tokio::sync::oneshot::channel();
+                let (started, failed) = tokio::sync::oneshot::channel::<()>();
+                let server = tokio::spawn(serve_http(
+                    listener,
+                    app,
+                    async move {
+                        let _ = shutdown.await;
+                    },
+                    async move {
+                        let _signal = started;
+                        if case == "blocking" {
+                            let result = program_inspection::blocking(|| panic!("panic in blocking")).await;
+                            assert!(result.unwrap_err().is_panic());
+                        } else if case == "unrelated" {
+                            let _ = tokio::spawn(async { panic!("panic in unrelated") }).await;
+                        } else {
+                            panic!("panic in async");
+                        }
+                    },
+                ));
+                assert!(failed.await.is_err());
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client
+                    .write_all(b"GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+                stop.send(()).unwrap();
+                server.await.unwrap().unwrap();
+            });
+    }
 }

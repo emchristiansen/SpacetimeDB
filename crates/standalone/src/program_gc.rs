@@ -74,18 +74,16 @@ impl ProgramGc {
                 }
                 program.hash
             } else {
-                log::warn!(
-                    "skipping program collection: replica {} has no committed program",
-                    replica.id
-                );
-                return Ok(());
+                // Successful inspection found no additional reference.
+                // Keep the bootstrap hash above and inspect this replica again next time.
+                continue;
             };
             live.insert(hash);
             committed.insert(replica.id, hash);
         }
         *self.committed.lock().unwrap() = committed;
         let storage = storage.clone();
-        tokio::task::spawn_blocking(move || {
+        spacetimedb::host::program_inspection::blocking(move || {
             let _exclusive = exclusive;
             storage.retain_programs(&live, &cache, legacy.then_some(programs))
         })
