@@ -138,7 +138,7 @@ pub fn validate(def: RawModuleDefV9) -> Result<ModuleDef> {
             )
                 .combine_errors()?;
             check_scheduled_functions_exist(&mut tables, &reducers, &procedures)?;
-            super::v10::check_file_lifecycle_signatures(&reducers, &typespace)?;
+            super::v10::check_lifecycle_signatures(&reducers, &typespace)?;
             Ok((tables, types, reducers, procedures, views))
         });
 

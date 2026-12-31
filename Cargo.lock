@@ -970,13 +970,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "ci-approvals-sync"
+name = "ci-ai-review"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ci-common",
  "clap 4.5.50",
  "duct",
+ "serde_json",
 ]
 
 [[package]]
@@ -6736,6 +6737,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "678054eb77286b51581ba43620cc911abf02758c91f93f479767aed0f90458b2"
 dependencies = [
  "rand_core 0.3.1",
+]
+
+[[package]]
+name = "recovery-test"
+version = "0.0.0"
+dependencies = [
+ "spacetimedb",
 ]
 
 [[package]]

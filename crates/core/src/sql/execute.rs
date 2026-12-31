@@ -146,6 +146,10 @@ fn run_inner<I: WasmInstance>(
             if !auth.has_write_access() {
                 return Err(anyhow!("Caller {} is not authorized to run SQL DML statements", auth.caller()).into());
             }
+            if stmt.table_id() == spacetimedb_datastore::system_tables::ST_VAR_ID && !stmt.changes_only_user_variables()
+            {
+                return Err(anyhow!("Only user-settable system variables can be set or reset through SQL").into());
+            }
             if stmt.table_id() == spacetimedb_datastore::system_tables::ST_ENV_ID {
                 return Err(anyhow!("Database environment variables can only be changed by publishing").into());
             }

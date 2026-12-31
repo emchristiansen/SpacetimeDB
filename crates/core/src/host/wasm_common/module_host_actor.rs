@@ -1455,6 +1455,13 @@ impl InstanceCommon {
             }
         };
 
+        if reducer_def.lifecycle == Some(Lifecycle::Reopened)
+            && matches!(status, EventStatus::Committed(_))
+            && let Err(err) = crate::host::recovery::record(info.relational_db(), &mut tx, &args)
+        {
+            status = EventStatus::FailedInternal(err.to_string());
+        }
+
         // Views must see the hook's writes as well as the reducer's. A failure in
         // either the hook or view execution rolls back all of these changes.
         if matches!(status, EventStatus::Committed(_))

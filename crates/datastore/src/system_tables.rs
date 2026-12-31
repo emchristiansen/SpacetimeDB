@@ -1873,11 +1873,13 @@ pub const ST_VARNAME_ROW_LIMIT: &str = "row_limit";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StVarName {
     RowLimit,
+    RecoveryGeneration,
 }
 impl From<StVarName> for &'static str {
     fn from(value: StVarName) -> Self {
         match value {
             StVarName::RowLimit => ST_VARNAME_ROW_LIMIT,
+            StVarName::RecoveryGeneration => "recovery_generation",
         }
     }
 }
@@ -1893,6 +1895,7 @@ impl FromStr for StVarName {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             ST_VARNAME_ROW_LIMIT => Ok(StVarName::RowLimit),
+            "recovery_generation" => Ok(StVarName::RecoveryGeneration),
             _ => Err(anyhow::anyhow!("Invalid system variable {s}")),
         }
     }
@@ -1909,7 +1912,7 @@ impl<'de> Deserialize<'de> for StVarName {
 impl StVarName {
     pub fn type_of(&self) -> AlgebraicType {
         match self {
-            StVarName::RowLimit => AlgebraicType::U64,
+            StVarName::RowLimit | StVarName::RecoveryGeneration => AlgebraicType::U64,
         }
     }
 }

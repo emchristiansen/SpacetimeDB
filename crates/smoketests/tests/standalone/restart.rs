@@ -185,3 +185,97 @@ fn test_add_remove_index_after_restart() {
     let result = test.subscribe(&[JOIN_QUERY]).expect_rows(0).run();
     assert!(result.is_err(), "Expected subscription to fail after removing indices");
 }
+
+#[test]
+fn cold_publish_repairs_a_failing_reopened_reducer() {
+    require_local_server!();
+    const BROKEN: &str = r#"
+use spacetimedb::{ReducerContext, Table};
+
+#[spacetimedb::table(accessor = history, public)]
+pub struct History {
+    #[primary_key]
+    generation: u64,
+    event: String,
+}
+
+#[spacetimedb::reducer(init)]
+fn init(ctx: &ReducerContext) {
+    ctx.db.history().insert(History { generation: 0, event: "original".into() });
+}
+
+#[spacetimedb::reducer(reopened)]
+fn recover(ctx: &ReducerContext, generation: u64) -> Result<(), String> {
+    ctx.db.history().insert(History { generation, event: "recovered".into() });
+    Err("persistent failure".into())
+}
+"#;
+    let mut test = Smoketest::builder().module_code(BROKEN).build();
+    assert!(test
+        .sql_confirmed("SELECT * FROM history")
+        .unwrap()
+        .contains("original"));
+    test.restart_server();
+
+    // Use the CLI's data-preserving pre_publish and PUT, with no intervening lookup.
+    test.write_module_code(&BROKEN.replace(r#"Err("persistent failure".into())"#, "Ok(())"))
+        .unwrap();
+    test.publish().current_database().unwrap().run().unwrap();
+    let rows = test.sql("SELECT * FROM history").unwrap();
+    assert!(rows.contains("original"), "{rows}");
+    assert_eq!(rows.matches("recovered").count(), 1, "{rows}");
+    assert!(test
+        .sql("SELECT * FROM history WHERE generation = 1")
+        .unwrap()
+        .contains("recovered"));
+}
+
+#[test]
+fn cold_publish_without_reopened_disconnects_with_the_stored_module() {
+    require_local_server!();
+    const STORED: &str = r#"
+use spacetimedb::{ReducerContext, Table};
+
+#[spacetimedb::table(accessor = cleanup, public)]
+pub struct Cleanup {
+    #[primary_key]
+    connection: spacetimedb::ConnectionId,
+    callback: String,
+}
+
+#[spacetimedb::reducer(client_disconnected)]
+fn disconnected(ctx: &ReducerContext) {
+    ctx.db.cleanup().insert(Cleanup { connection: ctx.connection_id().unwrap(), callback: "stored".into() });
+}
+"#;
+    let mut test = Smoketest::builder().module_code(STORED).build();
+    test.write_module_code(&STORED.replace("stored", "replacement"))
+        .unwrap();
+    let replacement = std::fs::read(test.build_rust_module().unwrap()).unwrap();
+    let subscribe = |test: &Smoketest| {
+        test.subscribe(&["SELECT * FROM cleanup"])
+            .confirmed(true)
+            .background()
+            .unwrap()
+    };
+    let clients = [subscribe(&test), subscribe(&test)];
+    test.restart_server();
+    drop(clients);
+
+    // Bypass preflight so it cannot accidentally do the old module's cleanup for the PUT.
+    let identity = test.database_identity.as_ref().unwrap();
+    let result = test
+        .api_call_with_body("PUT", &format!("/v1/database/{identity}"), Some(&replacement))
+        .unwrap();
+    assert_eq!(result.status_code, 200, "{}", String::from_utf8_lossy(&result.body));
+    let rows = test.sql_confirmed("SELECT * FROM cleanup").unwrap();
+    assert_eq!(rows.matches("stored").count(), 2, "{rows}");
+    assert!(!rows.contains("replacement"), "{rows}");
+
+    let client = subscribe(&test);
+    test.restart_server();
+    drop(client);
+    let rows = test.sql("SELECT * FROM cleanup").unwrap();
+    assert_eq!(rows.matches("stored").count(), 2, "{rows}");
+    assert!(rows.contains("replacement"), "{rows}");
+}

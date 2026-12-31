@@ -159,6 +159,7 @@ mod sym {
     symbol!(cache_policy);
     symbol!(allow_file_upload);
     symbol!(allow_file_delete);
+    symbol!(reopened);
     symbol!(client_connected);
     symbol!(client_disconnected);
     symbol!(column);

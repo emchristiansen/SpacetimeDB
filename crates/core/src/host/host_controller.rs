@@ -48,6 +48,7 @@ use spacetimedb_durability::{self as durability};
 use spacetimedb_engine::metrics::ENGINE_METRICS;
 use spacetimedb_engine::persistence::Persistence;
 use spacetimedb_engine::relational_db::OwnerIdentity;
+use spacetimedb_lib::db::raw_def::v9::Lifecycle;
 use spacetimedb_lib::{identity::AuthCtx, AlgebraicValue, Identity, Timestamp};
 use spacetimedb_paths::server::{ModuleLogsDir, ServerDataDir};
 use spacetimedb_runtime::AbortHandle;
@@ -603,7 +604,7 @@ impl HostController {
         // Note that `tokio::spawn` only cancels its tasks when the runtime shuts down,
         // at which point we won't be calling `try_init_host` again anyways.
         let rx = tokio::spawn(async move {
-            let initialized = this.try_init_host(database, replica_id).await?;
+            let initialized = this.try_init_host(database, replica_id, false).await?;
             let HostInit {
                 host,
                 bootstrap_completion,
@@ -676,6 +677,8 @@ impl HostController {
         &self,
         database: Database,
         replica_id: u64,
+        publishing: bool,
+        accepted: fn(&R) -> bool,
         f: impl FnOnce(HostController, Host) -> Fut + Send + 'static,
     ) -> anyhow::Result<R>
     where
@@ -708,14 +711,22 @@ impl HostController {
             let host = match guard.take() {
                 None => {
                     trace!("host not running, try_init");
-                    this.try_init_host(database, replica_id).await?.host
+                    this.try_init_host(database, replica_id, publishing).await?.host
                 }
                 Some(host) => {
                     trace!("host found, updating");
                     host
                 }
             };
-            let (host, update_result) = f(this, host).await;
+            let (mut host, update_result) = f(this, host).await;
+            if host.pending.is_some() {
+                // Only a pending recovery waits for the replacement.
+                if !update_result.as_ref().is_ok_and(accepted) {
+                    host.replica_ctx.relational_db().shutdown().await;
+                    return update_result;
+                }
+                host.activate().await?;
+            }
 
             // Rejected publication leaves the existing host usable. Restore it
             // before propagating validation or migration failure to the caller.
@@ -756,35 +767,41 @@ impl HostController {
             program.hash
         );
 
-        self.update_module_inner(database, replica_id, async move |this, mut host| {
-            let update_result = async {
-                let module = host.module.borrow().clone();
-                let previous = host
-                    .replica_ctx
-                    .relational_db()
-                    .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
-                let environment = environment.resulting_values(&previous)?;
-                if program.hash == module.info.module_hash {
-                    if environment == previous {
-                        return Ok(UpdateDatabaseResult::NoUpdateNeeded);
+        self.update_module_inner(
+            database,
+            replica_id,
+            true,
+            UpdateDatabaseResult::was_successful,
+            async move |this, mut host| {
+                let update_result = async {
+                    let module = host.module.borrow().clone();
+                    let previous = host
+                        .replica_ctx
+                        .relational_db()
+                        .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
+                    let environment = environment.resulting_values(&previous)?;
+                    if program.hash == module.info.module_hash {
+                        if environment == previous {
+                            return Ok(UpdateDatabaseResult::NoUpdateNeeded);
+                        }
+                        return module.update_environment(environment).await.map(Into::into);
                     }
-                    return module.update_environment(environment).await.map(Into::into);
+                    host.update_module(
+                        this.runtimes.clone(),
+                        program,
+                        policy,
+                        this.energy_monitor.clone(),
+                        this.unregister_fn(replica_id),
+                        this.db_cores.take(),
+                        environment,
+                    )
+                    .await
                 }
-                host.update_module(
-                    this.runtimes.clone(),
-                    program,
-                    policy,
-                    this.energy_monitor.clone(),
-                    this.unregister_fn(replica_id),
-                    this.db_cores.take(),
-                    environment,
-                )
-                .await
-            }
-            .await;
+                .await;
 
-            (host, update_result)
-        })
+                (host, update_result)
+            },
+        )
         .await
     }
 
@@ -799,26 +816,32 @@ impl HostController {
     ) -> anyhow::Result<UpdateEnvironmentResult> {
         environment.validate()?;
 
-        self.update_module_inner(database, replica_id, async move |_, host| {
-            let update_result = async {
-                let module = host.module.borrow().clone();
-                if module.info.module_hash != expected_module_hash {
-                    return Err(EnvironmentVersionConflict.into());
+        self.update_module_inner(
+            database,
+            replica_id,
+            false,
+            UpdateEnvironmentResult::was_successful,
+            async move |_, host| {
+                let update_result = async {
+                    let module = host.module.borrow().clone();
+                    if module.info.module_hash != expected_module_hash {
+                        return Err(EnvironmentVersionConflict.into());
+                    }
+                    let previous = host
+                        .replica_ctx
+                        .relational_db()
+                        .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
+                    let environment = environment.resulting_values(&previous)?;
+                    if environment == previous {
+                        return Ok(UpdateEnvironmentResult::NoUpdateNeeded);
+                    }
+                    module.update_environment(environment).await
                 }
-                let previous = host
-                    .replica_ctx
-                    .relational_db()
-                    .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
-                let environment = environment.resulting_values(&previous)?;
-                if environment == previous {
-                    return Ok(UpdateEnvironmentResult::NoUpdateNeeded);
-                }
-                module.update_environment(environment).await
-            }
-            .await;
+                .await;
 
-            (host, update_result)
-        })
+                (host, update_result)
+            },
+        )
         .await
     }
 
@@ -839,23 +862,81 @@ impl HostController {
             program.hash
         );
 
-        let Ok(guard) = self.acquire_read_lock(replica_id).await else {
-            bail!(
-                "unable to lock database {} for migration planning",
-                database.database_identity
-            );
-        };
-        let host = guard.as_ref().ok_or(NoSuchModule)?;
-
-        host.migrate_plan(
+        let (old_module_hash, old_schema) = self.migration_source(database, replica_id).await?;
+        let module_def = extract_schema_with_pools(
             self.page_pool.clone(),
             self.bsatn_rlb_pool.clone(),
             &self.runtimes,
+            program.bytes,
             host_type,
-            program,
-            style,
         )
-        .await
+        .await?;
+        let major_version_upgrade = matches!(
+            (old_schema.raw_module_def_version(), module_def.raw_module_def_version()),
+            (RawModuleDefVersion::V9OrEarlier, RawModuleDefVersion::V10)
+        );
+
+        let res = match ponder_migrate(&old_schema, &module_def) {
+            Ok(plan) => MigratePlanResult::Success {
+                old_module_hash,
+                new_module_hash: program.hash,
+                breaks_client: plan.breaks_client(),
+                plan: plan.pretty_print(style)?.into(),
+                major_version_upgrade,
+            },
+            Err(e) => MigratePlanResult::AutoMigrationError {
+                error: e,
+                major_version_upgrade,
+            },
+        };
+
+        Ok(res)
+    }
+
+    /// A preflight must not consume the pending reopen or depend on its success.
+    async fn migration_source(&self, database: Database, replica_id: u64) -> anyhow::Result<(Hash, Arc<ModuleDef>)> {
+        let guard = self
+            .acquire_write_lock(replica_id)
+            .await
+            .context("unable to lock replica for migration planning")?;
+        if let Some(host) = guard.as_ref() {
+            let module = host.module.borrow();
+            return Ok((module.info.module_hash, module.info.module_def.clone()));
+        }
+
+        // A cancelled HTTP request must not release the replica lock during replay or shutdown.
+        let this = self.clone();
+        let stored = tokio::spawn(async move {
+            let _guard = guard;
+            this.check_replica(replica_id).await?;
+            let (db, _) = this.open_database(&database, replica_id, None).await?;
+            let program = db.program();
+            db.shutdown().await;
+            match program? {
+                Some(program) => Ok(program),
+                None => Ok::<_, anyhow::Error>(Program {
+                    hash: database.initial_program,
+                    kind: database.host_type.into(),
+                    bytes: load_program(&this.program_storage, database.initial_program).await?,
+                }),
+            }
+        })
+        .await??;
+
+        // Older databases recorded JS as Wasm, as on the ordinary launch path.
+        let kind = match HostType::from(stored.kind) {
+            HostType::Wasm if !stored.bytes.starts_with(b"\0asm") => HostType::Js,
+            kind => kind,
+        };
+        let schema = extract_schema_with_pools(
+            self.page_pool.clone(),
+            self.bsatn_rlb_pool.clone(),
+            &self.runtimes,
+            stored.bytes,
+            kind,
+        )
+        .await?;
+        Ok((stored.hash, Arc::new(schema)))
     }
 
     /// Release all resources of the [`ModuleHost`] identified by `replica_id`,
@@ -1059,18 +1140,23 @@ impl HostController {
         timeout(Duration::from_secs(5), lock.read_owned()).await
     }
 
-    async fn try_init_host(&self, database: Database, replica_id: u64) -> anyhow::Result<HostInit> {
+    async fn check_replica(&self, replica_id: u64) -> anyhow::Result<()> {
         // A lookup or update may have read the replica before DELETE revoked it.
         if let Some(exists) = self.replica_exists.clone()
             && !asyncify(move || exists(replica_id)).await?
         {
             bail!("replica {replica_id} was removed before launch");
         }
+        Ok(())
+    }
+
+    async fn try_init_host(&self, database: Database, replica_id: u64, publishing: bool) -> anyhow::Result<HostInit> {
+        self.check_replica(replica_id).await?;
         let database_identity = database.database_identity;
         let metrics = self.standalone_metrics.then(|| DatabaseMetrics::new(database_identity));
         record_module_host_init_attempt(database_identity);
 
-        Host::try_init(self, database, replica_id)
+        Host::try_init(self, database, replica_id, publishing)
             .await
             .inspect_err(|error| {
                 let cause = HostInitError::metric_cause(error);
@@ -1337,6 +1423,14 @@ async fn update_module(
         .await
 }
 
+/// Kept private under the replica write lock until the installed program has recovered.
+struct PendingStart {
+    connected_clients: spacetimedb_engine::relational_db::ConnectedClients,
+    scheduler: SchedulerStarter,
+    idc: IdcActorStarter,
+    reopened: bool,
+}
+
 /// Encapsulates a database, associated module, and auxiliary state.
 struct Host {
     metrics: Option<DatabaseMetrics>,
@@ -1371,38 +1465,21 @@ struct Host {
     idc_client: reqwest::Client,
     /// IDC actor for the current module. [`ModuleHost::exit`] drains it;
     /// dropping this handle aborts the task if shutdown cannot finish.
-    idc_actor: IdcActor,
+    idc_actor: Option<IdcActor>,
+    pending: Option<PendingStart>,
 }
 
-impl Host {
-    /// Attempt to instantiate a [`Host`] from persistent storage.
-    ///
-    /// Note that this does **not** run module initialization routines, but may
-    /// create on-disk artifacts if the host / database did not exist.
-    #[tracing::instrument(level = "debug", skip_all)]
-    async fn try_init(
-        host_controller: &HostController,
-        database: Database,
+impl HostController {
+    /// Replay storage independently of module activation, including for a cold preflight.
+    async fn open_database(
+        &self,
+        database: &Database,
         replica_id: u64,
-    ) -> anyhow::Result<HostInit> {
+        tx_metrics_queue: Option<db::MetricsRecorderQueue>,
+    ) -> anyhow::Result<(RelationalDB, spacetimedb_engine::relational_db::ConnectedClients)> {
         let database_identity = database.database_identity;
-        let HostController {
-            data_dir,
-            default_config: config,
-            program_storage,
-            energy_monitor,
-            runtimes,
-            persistence,
-            bsatn_rlb_pool,
-            memory_observer,
-            owner_must_match_publisher,
-            ..
-        } = host_controller;
-        let replica_dir = data_dir.replica(replica_id);
+        let replica_dir = self.data_dir.replica(replica_id);
         let runtime = spacetimedb_runtime::Handle::tokio_current();
-        let (tx_metrics_queue, tx_metrics_recorder_task) = spawn_tx_metrics_recorder(&runtime);
-        let tx_metrics_recorder_task = guard(tx_metrics_recorder_task, |task| task.abort());
-
         let persistence_db = db::persistence::Database {
             id: database.id,
             database_identity: database.database_identity,
@@ -1417,28 +1494,23 @@ impl Host {
             ))
         };
         let owner_identity = OwnerIdentity::new(database.owner_identity)
-            .with_publisher_check((owner_must_match_publisher)(&persistence_db));
-        let (db, connected_clients) = match config.storage {
+            .with_publisher_check((self.owner_must_match_publisher)(&persistence_db));
+        let (db, connected_clients) = match self.default_config.storage {
             db::Storage::Memory => RelationalDB::open(
                 database.database_identity,
                 owner_identity,
                 EmptyHistory::new(),
                 {
-                    let mut persistence = persistence.ephemeral(&persistence_db, replica_id).await?;
+                    let mut persistence = self.persistence.ephemeral(&persistence_db, replica_id).await?;
                     persistence.table_storage = instrument_table_storage(persistence.table_storage);
                     persistence
                 },
-                Some(tx_metrics_queue),
+                tx_metrics_queue,
             )?,
             db::Storage::Disk => {
                 // Replay from the local state.
                 let history = relational_db::local_history(&replica_dir, &runtime).await?;
-                let persistence_db = db::persistence::Database {
-                    id: database.id,
-                    database_identity: database.database_identity,
-                    owner_identity: database.owner_identity,
-                };
-                let mut persistence = persistence.persistent(&persistence_db, replica_id).await?;
+                let mut persistence = self.persistence.persistent(&persistence_db, replica_id).await?;
                 persistence.table_storage = instrument_table_storage(persistence.table_storage);
                 // Loading a database from persistent storage involves heavy
                 // blocking I/O. `asyncify` to avoid blocking the async worker.
@@ -1450,7 +1522,7 @@ impl Host {
                             owner_identity,
                             history,
                             persistence,
-                            Some(tx_metrics_queue),
+                            tx_metrics_queue,
                         )
                     }
                 })
@@ -1469,7 +1541,41 @@ impl Host {
                 (db, clients)
             }
         };
-        let db = db.with_memory_observer(memory_observer.clone());
+        let db = db.with_memory_observer(self.memory_observer.clone());
+        Ok((db, connected_clients))
+    }
+}
+
+impl Host {
+    /// Attempt to instantiate a [`Host`] from persistent storage.
+    ///
+    /// Note that this does **not** run module initialization routines, but may
+    /// create on-disk artifacts if the host / database did not exist.
+    #[tracing::instrument(level = "debug", skip_all)]
+    async fn try_init(
+        host_controller: &HostController,
+        database: Database,
+        replica_id: u64,
+        publishing: bool,
+    ) -> anyhow::Result<HostInit> {
+        let HostController {
+            data_dir,
+            default_config: config,
+            program_storage,
+            energy_monitor,
+            runtimes,
+            bsatn_rlb_pool,
+            memory_observer,
+            ..
+        } = host_controller;
+        let replica_dir = data_dir.replica(replica_id);
+        let runtime = spacetimedb_runtime::Handle::tokio_current();
+        let (tx_metrics_queue, tx_metrics_recorder_task) = spawn_tx_metrics_recorder(&runtime);
+        let tx_metrics_recorder_task = guard(tx_metrics_recorder_task, |task| task.abort());
+
+        let (db, connected_clients) = host_controller
+            .open_database(&database, replica_id, Some(tx_metrics_queue))
+            .await?;
         let (mut program, program_needs_init) = match db.program()? {
             // Launch module with program from existing database.
             Some(program) => {
@@ -1621,6 +1727,71 @@ impl Host {
             idc_starter,
         } = launched;
 
+        let idc_config = host_controller
+            .idc_config
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("IDC transport is not configured"))?
+            .clone();
+        let disk_metrics_recorder_task: spacetimedb_runtime::AbortHandle =
+            tokio::spawn(metric_reporter(replica_ctx.clone())).abort_handle().into();
+        let view_cleanup_task = spawn_view_cleanup_loop(replica_ctx.relational_db().clone(), &runtime);
+
+        let module = watch::Sender::new(module_host);
+        let tx_metrics_recorder_task = scopeguard::ScopeGuard::into_inner(tx_metrics_recorder_task);
+
+        let mut host = Host {
+            metrics: None,
+            module,
+            replica_ctx,
+            scheduler,
+            disk_metrics_recorder_task,
+            tx_metrics_recorder_task,
+            view_cleanup_task,
+            idc_config,
+            idc_client: host_controller.idc_client.clone(),
+            idc_actor: None,
+            pending: Some(PendingStart {
+                connected_clients,
+                scheduler: scheduler_starter,
+                idc: idc_starter,
+                reopened: !program_needs_init,
+            }),
+        };
+        // Without a recovery hook, preserve the original startup order: the stored
+        // module disconnects its own dangling clients before any schema change.
+        if !publishing
+            || host
+                .module
+                .borrow()
+                .info
+                .module_def
+                .lifecycle_reducer(Lifecycle::Reopened)
+                .is_none()
+        {
+            host.activate().await?;
+        }
+        Ok(HostInit {
+            host,
+            bootstrap_completion,
+        })
+    }
+
+    async fn activate(&mut self) -> anyhow::Result<()> {
+        let PendingStart {
+            connected_clients,
+            scheduler: scheduler_starter,
+            idc,
+            reopened,
+        } = self.pending.take().expect("host starts once");
+        let module_host = self.module.borrow().clone();
+        let replica_ctx = &self.replica_ctx;
+        if reopened && let Err(error) = module_host.call_reopened().await {
+            // Release durable storage before a corrective publish opens it again.
+            drop((scheduler_starter, idc));
+            module_host.exit().await;
+            replica_ctx.relational_db().shutdown().await;
+            return Err(error);
+        }
         // Disconnect dangling clients.
         // No need to clear view tables here since we do it in `clear_all_clients`.
         for (identity, connection_id) in connected_clients {
@@ -1642,40 +1813,14 @@ impl Host {
         module_host.clear_all_clients().await?;
 
         scheduler_starter.start(&module_host)?;
-        let idc_config = host_controller
-            .idc_config
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("IDC transport is not configured"))?
-            .clone();
-        let idc_actor = idc_starter.start(
+        self.idc_actor = Some(idc.start(
             replica_ctx.relational_db().clone(),
             replica_ctx.database_identity,
-            host_controller.idc_client.clone(),
-            idc_config.clone(),
+            self.idc_client.clone(),
+            self.idc_config.clone(),
             module_host.downgrade(),
-        )?;
-        let disk_metrics_recorder_task: spacetimedb_runtime::AbortHandle =
-            tokio::spawn(metric_reporter(replica_ctx.clone())).abort_handle().into();
-        let view_cleanup_task = spawn_view_cleanup_loop(replica_ctx.relational_db().clone(), &runtime);
-
-        let module = watch::Sender::new(module_host);
-        let tx_metrics_recorder_task = scopeguard::ScopeGuard::into_inner(tx_metrics_recorder_task);
-
-        Ok(HostInit {
-            host: Host {
-                metrics: None,
-                module,
-                replica_ctx,
-                scheduler,
-                disk_metrics_recorder_task,
-                tx_metrics_recorder_task,
-                view_cleanup_task,
-                idc_config,
-                idc_client: host_controller.idc_client.clone(),
-                idc_actor,
-            },
-            bootstrap_completion,
-        })
+        )?);
+        Ok(())
     }
 
     /// Construct an in-memory instance of `database` running `program`.
@@ -1778,6 +1923,18 @@ impl Host {
         )
         .await?;
 
+        if let Some(pending) = &mut self.pending {
+            if update_result.was_successful() {
+                // Drop both unopened receivers before waiting for the old module to exit.
+                pending.scheduler = scheduler_starter;
+                pending.idc = idc_starter;
+                self.scheduler = scheduler;
+                let old = self.module.send_replace(module);
+                old.exit().await;
+            }
+            return Ok(update_result);
+        }
+
         // Only replace the module + scheduler if the update succeeded.
         // Otherwise, we want the database to continue running with the old state.
         match update_result {
@@ -1786,13 +1943,13 @@ impl Host {
                 scheduler_starter.start(&module)?;
                 let old_module = self.module.send_replace(module.clone());
                 old_module.exit().await;
-                self.idc_actor = idc_starter.start(
+                self.idc_actor = Some(idc_starter.start(
                     replica_ctx.relational_db().clone(),
                     replica_ctx.database_identity,
                     self.idc_client.clone(),
                     self.idc_config.clone(),
                     module.downgrade(),
-                )?;
+                )?);
             }
 
             // In this case, we need to disconnect all clients connected to the old module
@@ -1819,57 +1976,18 @@ impl Host {
                 // Dropping old_watcher afterwards disconnects its remaining watchers.
                 let old_module = old_watcher.borrow().clone();
                 old_module.exit().await;
-                self.idc_actor = idc_starter.start(
+                self.idc_actor = Some(idc_starter.start(
                     replica_ctx.relational_db().clone(),
                     replica_ctx.database_identity,
                     self.idc_client.clone(),
                     self.idc_config.clone(),
                     module.downgrade(),
-                )?;
+                )?);
             }
             _ => {}
         }
 
         Ok(update_result)
-    }
-
-    /// Generate a migration plan for the given `program`.
-    async fn migrate_plan(
-        &self,
-        page_pool: PagePool,
-        bsatn_rlb_pool: BsatnRowListBuilderPool,
-        host_runtimes: &Arc<HostRuntimes>,
-        host_type: HostType,
-        program: Program,
-        style: PrettyPrintStyle,
-    ) -> anyhow::Result<MigratePlanResult> {
-        let old_module = self.module.borrow().info.clone();
-
-        let module_def =
-            extract_schema_with_pools(page_pool, bsatn_rlb_pool, host_runtimes, program.bytes, host_type).await?;
-        let major_version_upgrade = matches!(
-            (
-                old_module.module_def.raw_module_def_version(),
-                module_def.raw_module_def_version()
-            ),
-            (RawModuleDefVersion::V9OrEarlier, RawModuleDefVersion::V10)
-        );
-
-        let res = match ponder_migrate(&old_module.module_def, &module_def) {
-            Ok(plan) => MigratePlanResult::Success {
-                old_module_hash: old_module.module_hash,
-                new_module_hash: program.hash,
-                breaks_client: plan.breaks_client(),
-                plan: plan.pretty_print(style)?.into(),
-                major_version_upgrade,
-            },
-            Err(e) => MigratePlanResult::AutoMigrationError {
-                error: e,
-                major_version_upgrade,
-            },
-        };
-
-        Ok(res)
     }
 }
 

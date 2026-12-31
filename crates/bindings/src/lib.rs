@@ -604,6 +604,15 @@ macro_rules! outbox {
 ///
 /// If an error occurs in the reducer, the client will be disconnected.
 ///
+/// ### The `reopened` reducer
+///
+/// Use `#[spacetimedb::reducer(reopened)] fn recover(ctx: &ReducerContext, generation: u64)`
+/// to run before dangling clients disconnect or scheduled work starts on an existing database.
+/// The first recovery has generation 1.
+/// Each later recovery follows generation `generation - 1`.
+/// A rolled-back call retries with the same generation and `ctx.timestamp`.
+/// Initial publication, module updates and instance replacement do not trigger this reducer.
+///
 /// ### The `client_disconnected` reducer
 ///
 /// This reducer is marked with `#[spacetimedb::reducer(client_disconnected)]`. It is run when a client disconnects from the SpacetimeDB module.
