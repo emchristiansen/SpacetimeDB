@@ -12,6 +12,8 @@ use spacetimedb_client_api::{
     ControlStateReadAccess as _, ControlStateWriteAccess as _, DatabaseDef, NodeDelegate as _,
 };
 use spacetimedb_datastore::execution_context::Workload;
+use spacetimedb_lib::environment::{EnvironmentRemove, EnvironmentUpdate};
+use spacetimedb_lib::identity::AuthCtx;
 use spacetimedb_lib::{scheduler::ScheduleAt, AlgebraicValue, Identity, Timestamp};
 use spacetimedb_paths::cli::{PrivKeyPath, PubKeyPath};
 use spacetimedb_paths::{server::ServerDataDir, FromPathUnchecked};
@@ -36,6 +38,46 @@ async fn events(env: &StandaloneEnv, id: u64) -> anyhow::Result<String> {
 #[test]
 #[serial_test::serial]
 fn reopened_commits_once_before_disconnect_and_scheduled_work() -> anyhow::Result<()> {
+    run_recovery(false)
+}
+
+#[test]
+#[serial_test::serial]
+fn publish_repairs_a_persistently_failing_reopen() -> anyhow::Result<()> {
+    run_recovery(true)
+}
+
+async fn check_sql_protection(env: &StandaloneEnv, id: u64) -> anyhow::Result<()> {
+    let module = env.leader(id).await?.module().await?;
+    let run = |sql: &'static str| {
+        let db = module.relational_db().clone();
+        async move {
+            spacetimedb::sql::execute::run(
+                db,
+                sql.into(),
+                AuthCtx::new(Identity::ZERO, Identity::ZERO),
+                None,
+                None,
+                &mut Vec::new(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "DELETE FROM st_var WHERE name = 'recovery_generation'",
+        "DELETE FROM st_var",
+        "UPDATE st_var SET name = 'row_limit' WHERE name = 'recovery_generation'",
+        "UPDATE st_var SET name = 'recovery_generation'",
+        "SET recovery_generation = 90",
+    ] {
+        assert!(run(sql).await.is_err(), "accepted {sql}");
+    }
+    run("SET row_limit = 5").await?;
+    run("DELETE FROM st_var WHERE name = 'row_limit'").await?;
+    Ok(())
+}
+
+fn run_recovery(repair: bool) -> anyhow::Result<()> {
     let compiled = CompiledModule::compile("recovery-test", CompilationMode::Debug);
     let bytes = compiled.program_bytes();
     start_runtime().block_on(async move {
@@ -101,7 +143,14 @@ fn reopened_commits_once_before_disconnect_and_scheduled_work() -> anyhow::Resul
                     &Identity::ZERO,
                     spec(updated.into()),
                     MigrationPolicy::Compatible,
-                    Default::default()
+                    if repair {
+                        EnvironmentUpdate {
+                            values: [("FAIL_RECOVERY".into(), "yes".into())].into(),
+                            ..Default::default()
+                        }
+                    } else {
+                        Default::default()
+                    }
                 )
                 .await?
                 .unwrap()
@@ -122,10 +171,14 @@ fn reopened_commits_once_before_disconnect_and_scheduled_work() -> anyhow::Resul
             })?;
             drop(module);
 
-            for expected in [
+            check_sql_protection(server, id).await?;
+            for (index, expected) in [
                 "reopen-1,disconnect,scheduled",
                 "reopen-1,disconnect,scheduled,reopen-2",
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let module = env.as_ref().unwrap().leader(id).await?.module().await?;
                 module.exit().await;
                 module.relational_db().shutdown().await;
@@ -137,6 +190,32 @@ fn reopened_commits_once_before_disconnect_and_scheduled_work() -> anyhow::Resul
                 );
                 let server = env.as_ref().unwrap();
                 server.configure_idc(0)?;
+                if repair && index == 0 {
+                    let error = events(server, id).await.unwrap_err();
+                    let launch = error
+                        .downcast_ref::<spacetimedb_standalone::GetLeaderHostError>()
+                        .unwrap();
+                    let spacetimedb_standalone::GetLeaderHostError::LaunchError { source } = launch else {
+                        panic!("unexpected failure: {error:#}");
+                    };
+                    let failed = source
+                        .downcast_ref::<spacetimedb::host::module_host::RecoveryFailed>()
+                        .unwrap();
+                    assert_eq!(failed.generation, 1);
+                    let result = server
+                        .publish_database(
+                            &Identity::ZERO,
+                            spec(bytes.clone()),
+                            MigrationPolicy::Compatible,
+                            EnvironmentUpdate {
+                                remove: EnvironmentRemove::All,
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .unwrap();
+                    assert!(result.was_successful(), "{result:?}");
+                }
                 // The second restart has no clients or scheduled work.
                 let observed = tokio::time::timeout(std::time::Duration::from_secs(60), async {
                     loop {
@@ -150,6 +229,7 @@ fn reopened_commits_once_before_disconnect_and_scheduled_work() -> anyhow::Resul
                 .await??;
                 assert_eq!(observed, expected);
                 assert_eq!(events(server, id).await?, expected);
+                check_sql_protection(server, id).await?;
             }
             anyhow::Ok(())
         })

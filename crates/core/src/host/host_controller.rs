@@ -603,7 +603,7 @@ impl HostController {
         // Note that `tokio::spawn` only cancels its tasks when the runtime shuts down,
         // at which point we won't be calling `try_init_host` again anyways.
         let rx = tokio::spawn(async move {
-            let initialized = this.try_init_host(database, replica_id).await?;
+            let initialized = this.try_init_host(database, replica_id, false).await?;
             let HostInit {
                 host,
                 bootstrap_completion,
@@ -676,6 +676,8 @@ impl HostController {
         &self,
         database: Database,
         replica_id: u64,
+        publishing: bool,
+        accepted: fn(&R) -> bool,
         f: impl FnOnce(HostController, Host) -> Fut + Send + 'static,
     ) -> anyhow::Result<R>
     where
@@ -708,14 +710,22 @@ impl HostController {
             let host = match guard.take() {
                 None => {
                     trace!("host not running, try_init");
-                    this.try_init_host(database, replica_id).await?.host
+                    this.try_init_host(database, replica_id, publishing).await?.host
                 }
                 Some(host) => {
                     trace!("host found, updating");
                     host
                 }
             };
-            let (host, update_result) = f(this, host).await;
+            let (mut host, update_result) = f(this, host).await;
+            if host.pending.is_some() {
+                // A cold publish never makes the old program available to callers.
+                if !update_result.as_ref().is_ok_and(accepted) {
+                    host.replica_ctx.relational_db().shutdown().await;
+                    return update_result;
+                }
+                host.activate().await?;
+            }
 
             // Rejected publication leaves the existing host usable. Restore it
             // before propagating validation or migration failure to the caller.
@@ -756,35 +766,41 @@ impl HostController {
             program.hash
         );
 
-        self.update_module_inner(database, replica_id, async move |this, mut host| {
-            let update_result = async {
-                let module = host.module.borrow().clone();
-                let previous = host
-                    .replica_ctx
-                    .relational_db()
-                    .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
-                let environment = environment.resulting_values(&previous)?;
-                if program.hash == module.info.module_hash {
-                    if environment == previous {
-                        return Ok(UpdateDatabaseResult::NoUpdateNeeded);
+        self.update_module_inner(
+            database,
+            replica_id,
+            true,
+            UpdateDatabaseResult::was_successful,
+            async move |this, mut host| {
+                let update_result = async {
+                    let module = host.module.borrow().clone();
+                    let previous = host
+                        .replica_ctx
+                        .relational_db()
+                        .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
+                    let environment = environment.resulting_values(&previous)?;
+                    if program.hash == module.info.module_hash {
+                        if environment == previous {
+                            return Ok(UpdateDatabaseResult::NoUpdateNeeded);
+                        }
+                        return module.update_environment(environment).await.map(Into::into);
                     }
-                    return module.update_environment(environment).await.map(Into::into);
+                    host.update_module(
+                        this.runtimes.clone(),
+                        program,
+                        policy,
+                        this.energy_monitor.clone(),
+                        this.unregister_fn(replica_id),
+                        this.db_cores.take(),
+                        environment,
+                    )
+                    .await
                 }
-                host.update_module(
-                    this.runtimes.clone(),
-                    program,
-                    policy,
-                    this.energy_monitor.clone(),
-                    this.unregister_fn(replica_id),
-                    this.db_cores.take(),
-                    environment,
-                )
-                .await
-            }
-            .await;
+                .await;
 
-            (host, update_result)
-        })
+                (host, update_result)
+            },
+        )
         .await
     }
 
@@ -799,26 +815,32 @@ impl HostController {
     ) -> anyhow::Result<UpdateEnvironmentResult> {
         environment.validate()?;
 
-        self.update_module_inner(database, replica_id, async move |_, host| {
-            let update_result = async {
-                let module = host.module.borrow().clone();
-                if module.info.module_hash != expected_module_hash {
-                    return Err(EnvironmentVersionConflict.into());
+        self.update_module_inner(
+            database,
+            replica_id,
+            false,
+            UpdateEnvironmentResult::was_successful,
+            async move |_, host| {
+                let update_result = async {
+                    let module = host.module.borrow().clone();
+                    if module.info.module_hash != expected_module_hash {
+                        return Err(EnvironmentVersionConflict.into());
+                    }
+                    let previous = host
+                        .replica_ctx
+                        .relational_db()
+                        .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
+                    let environment = environment.resulting_values(&previous)?;
+                    if environment == previous {
+                        return Ok(UpdateEnvironmentResult::NoUpdateNeeded);
+                    }
+                    module.update_environment(environment).await
                 }
-                let previous = host
-                    .replica_ctx
-                    .relational_db()
-                    .with_read_only(Workload::Internal, |tx| crate::db::environment::snapshot(tx))?;
-                let environment = environment.resulting_values(&previous)?;
-                if environment == previous {
-                    return Ok(UpdateEnvironmentResult::NoUpdateNeeded);
-                }
-                module.update_environment(environment).await
-            }
-            .await;
+                .await;
 
-            (host, update_result)
-        })
+                (host, update_result)
+            },
+        )
         .await
     }
 
@@ -1059,7 +1081,7 @@ impl HostController {
         timeout(Duration::from_secs(5), lock.read_owned()).await
     }
 
-    async fn try_init_host(&self, database: Database, replica_id: u64) -> anyhow::Result<HostInit> {
+    async fn try_init_host(&self, database: Database, replica_id: u64, publishing: bool) -> anyhow::Result<HostInit> {
         // A lookup or update may have read the replica before DELETE revoked it.
         if let Some(exists) = self.replica_exists.clone()
             && !asyncify(move || exists(replica_id)).await?
@@ -1070,7 +1092,7 @@ impl HostController {
         let metrics = self.standalone_metrics.then(|| DatabaseMetrics::new(database_identity));
         record_module_host_init_attempt(database_identity);
 
-        Host::try_init(self, database, replica_id)
+        Host::try_init(self, database, replica_id, publishing)
             .await
             .inspect_err(|error| {
                 let cause = HostInitError::metric_cause(error);
@@ -1337,6 +1359,14 @@ async fn update_module(
         .await
 }
 
+/// Kept private under the replica write lock until the installed program has recovered.
+struct PendingStart {
+    connected_clients: spacetimedb_engine::relational_db::ConnectedClients,
+    scheduler: SchedulerStarter,
+    idc: IdcActorStarter,
+    reopened: bool,
+}
+
 /// Encapsulates a database, associated module, and auxiliary state.
 struct Host {
     metrics: Option<DatabaseMetrics>,
@@ -1371,7 +1401,8 @@ struct Host {
     idc_client: reqwest::Client,
     /// IDC actor for the current module. [`ModuleHost::exit`] drains it;
     /// dropping this handle aborts the task if shutdown cannot finish.
-    idc_actor: IdcActor,
+    idc_actor: Option<IdcActor>,
+    pending: Option<PendingStart>,
 }
 
 impl Host {
@@ -1384,6 +1415,7 @@ impl Host {
         host_controller: &HostController,
         database: Database,
         replica_id: u64,
+        publishing: bool,
     ) -> anyhow::Result<HostInit> {
         let database_identity = database.database_identity;
         let HostController {
@@ -1610,7 +1642,6 @@ impl Host {
             ));
         } else {
             repair_stale_view_backing_tables_on_launch(&launched)?;
-            launched.module_host.call_reopened().await?;
             drop(program)
         }
 
@@ -1622,6 +1653,61 @@ impl Host {
             idc_starter,
         } = launched;
 
+        let idc_config = host_controller
+            .idc_config
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("IDC transport is not configured"))?
+            .clone();
+        let disk_metrics_recorder_task: spacetimedb_runtime::AbortHandle =
+            tokio::spawn(metric_reporter(replica_ctx.clone())).abort_handle().into();
+        let view_cleanup_task = spawn_view_cleanup_loop(replica_ctx.relational_db().clone(), &runtime);
+
+        let module = watch::Sender::new(module_host);
+        let tx_metrics_recorder_task = scopeguard::ScopeGuard::into_inner(tx_metrics_recorder_task);
+
+        let mut host = Host {
+            metrics: None,
+            module,
+            replica_ctx,
+            scheduler,
+            disk_metrics_recorder_task,
+            tx_metrics_recorder_task,
+            view_cleanup_task,
+            idc_config,
+            idc_client: host_controller.idc_client.clone(),
+            idc_actor: None,
+            pending: Some(PendingStart {
+                connected_clients,
+                scheduler: scheduler_starter,
+                idc: idc_starter,
+                reopened: !program_needs_init,
+            }),
+        };
+        if !publishing {
+            host.activate().await?;
+        }
+        Ok(HostInit {
+            host,
+            bootstrap_completion,
+        })
+    }
+
+    async fn activate(&mut self) -> anyhow::Result<()> {
+        let PendingStart {
+            connected_clients,
+            scheduler: scheduler_starter,
+            idc,
+            reopened,
+        } = self.pending.take().expect("host starts once");
+        let module_host = self.module.borrow().clone();
+        let replica_ctx = &self.replica_ctx;
+        if reopened && let Err(error) = module_host.call_reopened().await {
+            // Release durable storage before a corrective publish opens it again.
+            drop((scheduler_starter, idc));
+            module_host.exit().await;
+            replica_ctx.relational_db().shutdown().await;
+            return Err(error);
+        }
         // Disconnect dangling clients.
         // No need to clear view tables here since we do it in `clear_all_clients`.
         for (identity, connection_id) in connected_clients {
@@ -1643,40 +1729,14 @@ impl Host {
         module_host.clear_all_clients().await?;
 
         scheduler_starter.start(&module_host)?;
-        let idc_config = host_controller
-            .idc_config
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("IDC transport is not configured"))?
-            .clone();
-        let idc_actor = idc_starter.start(
+        self.idc_actor = Some(idc.start(
             replica_ctx.relational_db().clone(),
             replica_ctx.database_identity,
-            host_controller.idc_client.clone(),
-            idc_config.clone(),
+            self.idc_client.clone(),
+            self.idc_config.clone(),
             module_host.downgrade(),
-        )?;
-        let disk_metrics_recorder_task: spacetimedb_runtime::AbortHandle =
-            tokio::spawn(metric_reporter(replica_ctx.clone())).abort_handle().into();
-        let view_cleanup_task = spawn_view_cleanup_loop(replica_ctx.relational_db().clone(), &runtime);
-
-        let module = watch::Sender::new(module_host);
-        let tx_metrics_recorder_task = scopeguard::ScopeGuard::into_inner(tx_metrics_recorder_task);
-
-        Ok(HostInit {
-            host: Host {
-                metrics: None,
-                module,
-                replica_ctx,
-                scheduler,
-                disk_metrics_recorder_task,
-                tx_metrics_recorder_task,
-                view_cleanup_task,
-                idc_config,
-                idc_client: host_controller.idc_client.clone(),
-                idc_actor,
-            },
-            bootstrap_completion,
-        })
+        )?);
+        Ok(())
     }
 
     /// Construct an in-memory instance of `database` running `program`.
@@ -1779,6 +1839,18 @@ impl Host {
         )
         .await?;
 
+        if let Some(pending) = &mut self.pending {
+            if update_result.was_successful() {
+                // Drop both unopened receivers before waiting for the old module to exit.
+                pending.scheduler = scheduler_starter;
+                pending.idc = idc_starter;
+                self.scheduler = scheduler;
+                let old = self.module.send_replace(module);
+                old.exit().await;
+            }
+            return Ok(update_result);
+        }
+
         // Only replace the module + scheduler if the update succeeded.
         // Otherwise, we want the database to continue running with the old state.
         match update_result {
@@ -1787,13 +1859,13 @@ impl Host {
                 scheduler_starter.start(&module)?;
                 let old_module = self.module.send_replace(module.clone());
                 old_module.exit().await;
-                self.idc_actor = idc_starter.start(
+                self.idc_actor = Some(idc_starter.start(
                     replica_ctx.relational_db().clone(),
                     replica_ctx.database_identity,
                     self.idc_client.clone(),
                     self.idc_config.clone(),
                     module.downgrade(),
-                )?;
+                )?);
             }
 
             // In this case, we need to disconnect all clients connected to the old module
@@ -1820,13 +1892,13 @@ impl Host {
                 // Dropping old_watcher afterwards disconnects its remaining watchers.
                 let old_module = old_watcher.borrow().clone();
                 old_module.exit().await;
-                self.idc_actor = idc_starter.start(
+                self.idc_actor = Some(idc_starter.start(
                     replica_ctx.relational_db().clone(),
                     replica_ctx.database_identity,
                     self.idc_client.clone(),
                     self.idc_config.clone(),
                     module.downgrade(),
-                )?;
+                )?);
             }
             _ => {}
         }

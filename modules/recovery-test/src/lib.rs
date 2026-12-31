@@ -1,6 +1,11 @@
 use spacetimedb::{ProcedureContext, ReducerContext, ScheduleAt, Table, Timestamp};
 use std::cell::Cell;
 
+#[spacetimedb::env]
+pub struct Env {
+    pub FAIL_RECOVERY: Option<String>,
+}
+
 #[spacetimedb::table(accessor = event)]
 pub struct Event {
     #[primary_key]
@@ -40,6 +45,9 @@ fn recover(ctx: &ReducerContext, generation: u64) -> Result<(), String> {
         static ATTEMPT: Cell<Option<(u64, Timestamp)>> = const { Cell::new(None) };
     }
     record(ctx, format!("reopen-{generation}"));
+    if ctx.env.FAIL_RECOVERY().is_some() {
+        return Err("recovery remains broken until republished".into());
+    }
     let sample = (generation, ctx.timestamp);
     if let Some(previous) = ATTEMPT.with(|attempt| attempt.replace(Some(sample))) {
         assert_eq!(previous, sample);

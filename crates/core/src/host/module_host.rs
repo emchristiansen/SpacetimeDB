@@ -2999,7 +2999,11 @@ impl ModuleHost {
         let result = attempt().await?;
         if result.is_err() {
             tracing::warn!(generation, outcome = ?result.outcome, "retrying rolled-back recovery");
-            attempt().await?.outcome.into_result()?;
+            attempt()
+                .await?
+                .outcome
+                .into_result()
+                .map_err(|source| RecoveryFailed { generation, source })?;
         }
         Ok(())
     }
@@ -4938,4 +4942,14 @@ mod tests {
 
         Ok(())
     }
+}
+
+/// Both transactions rolled back.
+/// The next publisher may replace the program before recovery.
+#[derive(Debug, thiserror::Error)]
+#[error("database recovery failed twice at generation {generation}: {source}")]
+pub struct RecoveryFailed {
+    pub generation: u64,
+    #[source]
+    source: anyhow::Error,
 }

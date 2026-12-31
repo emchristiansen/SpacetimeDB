@@ -408,7 +408,12 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
                 let database_id = database.id;
                 let database_identity = database.database_identity;
 
-                let leader = self.leader(database_id).await?;
+                // Resolving through leader() would reopen the stored program before we can replace it.
+                let replica = self
+                    .control_db
+                    .get_leader_replica_by_database(database_id)
+                    .ok_or(GetLeaderHostError::NoSuchReplica)?;
+                let leader = Host::new(replica.id, self.host_controller.clone());
                 let update_result = leader
                     .update(
                         database,

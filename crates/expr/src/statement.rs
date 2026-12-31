@@ -40,6 +40,27 @@ pub enum DML {
 }
 
 impl DML {
+    /// For st_var, permit only SET and a targeted reset of a user-settable variable.
+    /// A broad predicate or a rename could change a host-owned variable.
+    pub fn changes_only_user_variables(&self) -> bool {
+        let allowed = |value: &AlgebraicValue| matches!(value, AlgebraicValue::String(name) if is_var_valid(name));
+        match self {
+            Self::Insert(insert) => insert.rows.iter().all(|row| row.elements.first().is_some_and(allowed)),
+            Self::Delete(delete) => {
+                let Some(Expr::BinOp(BinOp::Eq, lhs, rhs)) = &delete.filter else {
+                    return false;
+                };
+                match (lhs.as_ref(), rhs.as_ref()) {
+                    (Expr::Field(field), Expr::Value(value, _)) | (Expr::Value(value, _), Expr::Field(field)) => {
+                        field.field == 0 && allowed(value)
+                    }
+                    _ => false,
+                }
+            }
+            Self::Update(_) => false,
+        }
+    }
+
     /// Returns the schema of the table on which this mutation applies
     pub fn table_schema(&self) -> &TableOrViewSchema {
         match self {
