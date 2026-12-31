@@ -569,6 +569,9 @@ pub enum Lifecycle {
     /// The reducer decides whether to delete a file, in the transaction that deletes it.
     /// It takes the file's [`crate::FileId`], and clients can't call it.
     AllowFileDelete,
+    /// Called when an existing database opens, before client cleanup and scheduling.
+    /// Takes the one-based recovery generation as a u64.
+    Reopened,
 }
 
 /// A procedure definition.

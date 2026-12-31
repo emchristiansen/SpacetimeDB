@@ -298,7 +298,7 @@ pub fn validate(def: RawModuleDefV10) -> Result<ModuleDef> {
                     check_function_names_are_unique(reducers, procedures, views)?;
                 // Attach lifecycles to their respective reducers
                 attach_lifecycles_to_reducers(&mut reducers, lifecycles)?;
-                check_file_lifecycle_signatures(&reducers, &typespace)?;
+                check_lifecycle_signatures(&reducers, &typespace)?;
 
                 // Attach schedules to their respective tables
                 attach_schedules_to_tables(&mut tables, schedules)?;
@@ -1211,11 +1211,10 @@ fn attach_lifecycles_to_reducers(
     Ok(())
 }
 
-/// The host calls the `allow_file_upload` reducer with one `UploadRequest`, and the `allow_file_delete`
-/// reducer with one `FileId`, so each must take exactly that.
+/// Validate the single argument supplied by the host for each parameterized lifecycle.
 ///
 /// Compares the shapes of the types, ignoring names, which case conversion may have changed.
-pub(crate) fn check_file_lifecycle_signatures(
+pub(crate) fn check_lifecycle_signatures(
     reducers: &IndexMap<Identifier, ReducerDef>,
     typespace: &Typespace,
 ) -> Result<()> {
@@ -1248,6 +1247,7 @@ pub(crate) fn check_file_lifecycle_signatures(
             UploadRequest::make_type(b)
         }),
         check(Lifecycle::AllowFileDelete, "FileId", FileId::make_type),
+        check(Lifecycle::Reopened, "u64", |_| AlgebraicType::U64),
     )
         .combine_errors()?;
     Ok(())
@@ -2794,6 +2794,21 @@ mod tests {
             let result: Result<ModuleDef> = builder.finish().try_into();
             expect_error_matching!(result, ValidationError::FileLifecycleSignature { reducer, .. } => {
                 &reducer[..] == "check_upload"
+            });
+        }
+    }
+
+    #[test]
+    fn reopened_requires_a_generation() {
+        for params in [
+            ProductType::unit(),
+            ProductType::from([("generation", AlgebraicType::U32)]),
+        ] {
+            let mut builder = RawModuleDefV10Builder::new();
+            builder.add_lifecycle_reducer(Lifecycle::Reopened, "recover", params);
+            let result: Result<ModuleDef> = builder.finish().try_into();
+            expect_error_matching!(result, ValidationError::FileLifecycleSignature { lifecycle, .. } => {
+                lifecycle == &Lifecycle::Reopened
             });
         }
     }

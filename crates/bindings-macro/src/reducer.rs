@@ -20,6 +20,7 @@ enum LifecycleReducer {
     Update(Span),
     AllowFileUpload(Span),
     AllowFileDelete(Span),
+    Reopened(Span),
 }
 impl LifecycleReducer {
     fn to_lifecycle_value(&self) -> Option<TokenStream> {
@@ -28,6 +29,7 @@ impl LifecycleReducer {
         | Self::ClientDisconnected(span)
         | Self::Update(span)
         | Self::AllowFileUpload(span)
+        | Self::Reopened(span)
         | Self::AllowFileDelete(span)) = *self;
         let name = match self {
             Self::Init(_) => "Init",
@@ -35,6 +37,7 @@ impl LifecycleReducer {
             Self::ClientDisconnected(_) => "OnDisconnect",
             Self::AllowFileUpload(_) => "AllowFileUpload",
             Self::AllowFileDelete(_) => "AllowFileDelete",
+            Self::Reopened(_) => "Reopened",
             Self::Update(_) => return None,
         };
         let ident = Ident::new(name, span);
@@ -58,6 +61,7 @@ impl ReducerArgs {
                 sym::update => set_lifecycle(LifecycleReducer::Update)?,
                 sym::allow_file_upload => set_lifecycle(LifecycleReducer::AllowFileUpload)?,
                 sym::allow_file_delete => set_lifecycle(LifecycleReducer::AllowFileDelete)?,
+                sym::reopened => set_lifecycle(LifecycleReducer::Reopened)?,
                 sym::name => {
                     check_duplicate(&args.name, &meta)?;
                     args.name = Some(meta.value()?.parse()?);

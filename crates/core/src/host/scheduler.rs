@@ -965,6 +965,10 @@ fn function_to_reducer_call_params(
     let Some((id, def, owning)) = module.reducer_by_name_with_module(name) else {
         return Err(anyhow!("Reducer `{name}` not found"));
     };
+    // Volatile scheduling can name a reducer without a scheduling table.
+    if def.lifecycle == Some(spacetimedb_lib::db::raw_def::v9::Lifecycle::Reopened) {
+        return Err(anyhow!("only database recovery can invoke `{name}`"));
+    }
     let args = args.into_tuple_for_def(owning, def).map_err(InvalidReducerArguments)?;
 
     let (ts, instant) = scheduled_call_time(at);

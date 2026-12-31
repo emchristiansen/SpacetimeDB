@@ -2975,6 +2975,35 @@ impl ModuleHost {
         res
     }
 
+    /// Run before the launcher exposes the host, including when no clients survived.
+    pub(super) async fn call_reopened(&self) -> anyhow::Result<()> {
+        let module = &self.info.module_def;
+        let Some((id, reducer)) = module.lifecycle_reducer(Lifecycle::Reopened) else {
+            return Ok(());
+        };
+        let timestamp = Timestamp::now();
+        let generation = self
+            .relational_db()
+            .with_read_only(Workload::Internal, |tx| super::recovery::next(tx))?;
+        let bytes = spacetimedb_lib::bsatn::to_vec(&generation)?;
+        let args = FunctionArgs::Bsatn(bytes.into())
+            .into_tuple_for_def(module, reducer)
+            .map_err(InvalidReducerArguments)?;
+
+        // Retry a definite rollback once, never a transport error with unknown commit status.
+        // A persistent failure must fail the launch rather than admitting work.
+        let attempt = || {
+            let params = CallReducerParams::from_system(timestamp, self.info.owner_identity, id, args.clone());
+            self.call_reducer_with_params(&reducer.name, params)
+        };
+        let result = attempt().await?;
+        if result.is_err() {
+            tracing::warn!(generation, outcome = ?result.outcome, "retrying rolled-back recovery");
+            attempt().await?.outcome.into_result()?;
+        }
+        Ok(())
+    }
+
     /// Whether the module defines an `#[reducer(allow_file_upload)]` lifecycle reducer.
     /// Without one, it accepts no uploads.
     pub fn accepts_file_uploads(&self) -> bool {

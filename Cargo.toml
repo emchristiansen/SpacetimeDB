@@ -53,6 +53,7 @@ members = [
   "modules/perf-test",
   "modules/module-test",
   "modules/environment-test",
+  "modules/recovery-test",
   "modules/idc-auth-test",
   "modules/is-internal-test",
   "templates/basic-rs/spacetimedb",

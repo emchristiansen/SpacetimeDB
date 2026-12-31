@@ -1610,6 +1610,7 @@ impl Host {
             ));
         } else {
             repair_stale_view_backing_tables_on_launch(&launched)?;
+            launched.module_host.call_reopened().await?;
             drop(program)
         }
 

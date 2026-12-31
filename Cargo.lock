@@ -6740,6 +6740,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "recovery-test"
+version = "0.0.0"
+dependencies = [
+ "spacetimedb",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
