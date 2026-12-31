@@ -46,7 +46,7 @@ use spacetimedb_table::{blob_store::BlobHash, page::Page, page_pool::PagePool, t
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
-use std::ops::{Range, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{
@@ -1293,14 +1293,40 @@ impl SnapshotRepository {
         path.rename_invalid().map_err(Into::into)
     }
 
+    /// Resolve the optional parent's objects without creating anything under its path.
+    fn compression_parent(offset: TxOffset, dir: &SnapshotDirPath) -> Result<ObjectMap<PathBuf>, SnapshotError> {
+        // SnapshotFilePath::open_file creates directories even for read-only opens.
+        let file = File::open(dir.snapshot_file(offset))?;
+        let (_, manifest) = Snapshot::read_from(CompressReader::new(file)?)?;
+        if manifest.magic() != MAGIC || manifest.tx_offset() != offset {
+            return Ok(ObjectMap::new());
+        }
+        let objects = dir.objects();
+        let (manifest, split): (&v0::Snapshot, bool) = match &manifest {
+            Snapshot::V0(snapshot) => (snapshot, false),
+            Snapshot::V1(snapshot) => (snapshot, true),
+        };
+        Ok(manifest
+            .objects()
+            .map(|key| {
+                let root = match (split, key) {
+                    (false, _) => objects.0.clone(),
+                    (true, ObjectKey::Blob(_)) => objects.blobs().0,
+                    (true, ObjectKey::Page(_)) => objects.pages().0,
+                };
+                (key, DirTrie::file_path_in(root, key.as_bytes()))
+            })
+            .collect())
+    }
+
     /// Compress the `current` snapshot, unless it is already compressed.
     ///
     /// If a `parent` snapshot is given, its object repo will be used to
     /// hardlink common objects and avoid re-compressing them:
     ///
     /// If an object in `current` is uncompressed, but exists in `parent` and
-    /// is compressed, a hardlink is created in `current`. Otherwise, the object
-    /// in `current` is compressed in place.
+    /// is compressed, reuse it only after verifying its decoded content against the key.
+    /// An unusable parent is a cache miss, so compress the current object locally.
     ///
     /// The `parent`'s object repo is never modified.
     ///
@@ -1325,18 +1351,52 @@ impl SnapshotRepository {
             return Ok(stats);
         }
 
-        let old = if let Some((tx_offset, snapshot_dir)) = parent {
-            let snapshot_file_path = snapshot_dir.snapshot_file(*tx_offset);
-            let (_, manifest, _) = common::read_from_file(&snapshot_file_path)?;
-            let snapshot = manifest.into_writable(snapshot_dir)?;
-            snapshot.object_keys_and_file_paths().collect()
-        } else {
-            ObjectMap::new()
-        };
+        let old = parent
+            .and_then(|(offset, dir)| Self::compression_parent(*offset, dir).ok())
+            .unwrap_or_default();
+        let pool = PagePool::new(None);
+
+        fn verified(path: &Path, key: ObjectKey, size: u64, pool: &PagePool) -> io::Result<bool> {
+            use std::io::Read;
+
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Ok(false);
+            }
+            let reader = CompressReader::new(File::open(path)?)?;
+            if !reader.is_compressed() {
+                return Ok(false);
+            }
+            // Bound decompression by the current object's length and require EOF.
+            let mut reader = reader.take(size.saturating_add(1));
+            let hash = match key {
+                ObjectKey::Blob(_) => {
+                    let mut hasher = blake3::Hasher::new();
+                    if io::copy(&mut reader, &mut hasher)? != size {
+                        return Ok(false);
+                    }
+                    hasher.finalize()
+                }
+                ObjectKey::Page(_) => {
+                    // Page keys hash logical contents, not the serialized bytes.
+                    let mut bytes = Vec::new();
+                    if reader.read_to_end(&mut bytes)? as u64 != size {
+                        return Ok(false);
+                    }
+                    let Ok(page) = pool.take_deserialize_from(&bytes) else {
+                        return Ok(false);
+                    };
+                    let hash = page.content_hash();
+                    pool.put(page);
+                    hash
+                }
+            };
+            Ok(hash.as_bytes() == key.as_bytes())
+        }
 
         // Replace the original file with the compressed one.
         fn compress(
             old: &ObjectMap<PathBuf>,
+            pool: &PagePool,
             src: &PathBuf,
             key: Option<ObjectKey>,
             stats: Option<&mut ObjectCompressionStats>,
@@ -1345,24 +1405,33 @@ impl SnapshotRepository {
             if read.is_compressed() {
                 return Ok(()); // Already compressed
             }
+            let dst = src.with_extension("_tmp");
             if let Some(key) = key
                 && let Some(old_path) = old.get(&key)
             {
-                let old_file = CompressReader::new(o_rdonly().open(old_path)?)?;
-                if old_file.is_compressed() {
-                    std::fs::hard_link(old_path, src.with_extension("_tmp"))?;
-                    std::fs::rename(src.with_extension("_tmp"), src)?;
-                    if let Some(parent) = src.parent().map(FileOrDirPath::Dir) {
-                        parent.sync_all()?;
+                let size = fs::metadata(src)?.len();
+                // Pin the inode before checking it, since retention may remove the parent.
+                match fs::hard_link(old_path, &dst) {
+                    Ok(()) if verified(&dst, key, size, pool).unwrap_or(false) => {
+                        fs::rename(&dst, src)?;
+                        if let Some(parent) = src.parent().map(FileOrDirPath::Dir) {
+                            parent.sync_all()?;
+                        }
+                        if let Some(stats) = stats {
+                            stats.hardlinked += 1;
+                        }
+                        return Ok(());
                     }
-                    if let Some(stats) = stats {
-                        stats.hardlinked += 1;
+                    Ok(()) => fs::remove_file(&dst)?,
+                    // A missing or unreadable source is optional.
+                    // Preserve link errors when the source is still available.
+                    Err(error) if old_path.is_file() && File::open(old_path).is_ok() => {
+                        return Err(error.into());
                     }
-                    return Ok(());
+                    Err(_) => {}
                 }
             }
 
-            let dst = src.with_extension("_tmp");
             let mut write = BufWriter::new(o_excl().open(&dst)?);
             // The default frame size compress better.
             let compression_stats = compress_with_zstd(read, &mut write, None)?;
@@ -1388,7 +1457,7 @@ impl SnapshotRepository {
 
         let snapshot = manifest.into_writable(snapshot_dir)?;
         for (key, path) in snapshot.object_keys_and_file_paths() {
-            compress(&old, &path, Some(key), Some(&mut stats)).inspect_err(|err| {
+            compress(&old, &pool, &path, Some(key), Some(&mut stats)).inspect_err(|err| {
                 log::error!("Failed to compress object file {path:?}: {err}");
             })?;
         }
@@ -1398,7 +1467,7 @@ impl SnapshotRepository {
         // which marks the whole snapshot as compressed.
         //
         // Don't update the stats for the snapshot file.
-        compress(&old, &snapshot_file_path.0, None, None).inspect_err(|err| {
+        compress(&old, &pool, &snapshot_file_path.0, None, None).inspect_err(|err| {
             log::error!("Failed to compress snapshot file {snapshot_file_path:?}: {err}");
         })?;
         File::open(&snapshot_dir.0)?.sync_all()?;
@@ -1419,14 +1488,26 @@ impl SnapshotRepository {
         stats: &mut CompressionStats,
         range: impl RangeBounds<TxOffset>,
     ) -> Result<(), SnapshotError> {
-        let mut snapshots = self
-            .all_snapshots()?
-            .filter(|offset| range.contains(offset))
-            .map(|offset| (offset, self.snapshot_dir_path(offset)))
-            .collect::<Vec<_>>();
+        // The first snapshot in a new round can reuse objects from the preceding round.
+        // Find its parent in the same listing without including it in the compression stats.
+        let before = match range.start_bound() {
+            Bound::Included(&start) => start.checked_sub(1),
+            Bound::Excluded(&start) => Some(start),
+            Bound::Unbounded => None,
+        };
+        let mut parent = None;
+        let mut snapshots = Vec::new();
+        for offset in self.all_snapshots()? {
+            if before.is_some_and(|last| offset <= last) {
+                parent = parent.max(Some(offset));
+            } else if range.contains(&offset) {
+                snapshots.push((offset, self.snapshot_dir_path(offset)));
+            }
+        }
         snapshots.sort_by_key(|&(offset, _)| offset);
 
-        let mut previous = None;
+        let parent = parent.map(|offset| (offset, self.snapshot_dir_path(offset)));
+        let mut previous = parent.as_ref();
         for current in &snapshots {
             let start = Instant::now();
             let object_stats = Self::compress_snapshot(previous, current)?;

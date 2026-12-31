@@ -87,10 +87,14 @@ impl DirTrie {
     }
 
     pub fn file_path(&self, file_id: &FileId) -> PathBuf {
+        Self::file_path_in(self.root.clone(), file_id)
+    }
+
+    /// Compute an entry path without creating the trie or any of its directories.
+    pub fn file_path_in(mut file_path: PathBuf, file_id: &FileId) -> PathBuf {
         // TODO(perf, bikeshedding): avoid allocating a `String`.
         let file_id_hex = hex::encode(file_id);
 
-        let mut file_path = self.root.clone();
         // Two additional chars for slashes.
         file_path.reserve(FILE_ID_HEX_CHARS + 2);
 
