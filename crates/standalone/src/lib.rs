@@ -140,17 +140,6 @@ impl StandaloneEnv {
             Ok(replicas.get_replica_by_id(id)?.is_some())
         });
         let program_gc = Arc::new(program_gc::ProgramGc::new(config.db_config.storage));
-        if let Err(error) = program_gc
-            .collect(
-                program_gc::Collection::Startup,
-                &control_db,
-                &host_controller,
-                &program_store,
-            )
-            .await
-        {
-            log::warn!("skipping incomplete startup program collection: {error:#}");
-        }
         let client_actor_index = ClientActorIndex::new();
         let jwt_keys = certs.get_or_create_keys()?;
 
@@ -177,6 +166,22 @@ impl StandaloneEnv {
             auth_provider: Arc::new(auth_env),
             websocket_options: config.websocket,
         }))
+    }
+
+    /// Run after the HTTP server answers its readiness request.
+    pub async fn collect_startup_programs(self: Arc<Self>) {
+        if let Err(error) = self
+            .program_gc
+            .collect(
+                program_gc::Collection::Startup,
+                &self.control_db,
+                &self.host_controller,
+                &self.program_store,
+            )
+            .await
+        {
+            log::warn!("skipping incomplete startup program collection: {error:#}");
+        }
     }
 
     pub fn data_dir(&self) -> &Arc<ServerDataDir> {
@@ -975,6 +980,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_sweep_distinguishes_empty_and_unreadable_replicas() -> Result<()> {
+        let temp = TempDir::new()?;
+        let (mut config, ca, data_dir) = test_config(&temp)?;
+        config.db_config.storage = Storage::Disk;
+        let env = StandaloneEnv::init(config, &ca, data_dir.clone(), JobCores::without_pinned_cores()).await?;
+        let orphan = env.program_store.put(b"unreferenced").await?;
+        let wasm = b"\0asm\x01\0\0\0";
+        let bootstrap = env.program_store.put(wasm).await?;
+        let database = Database {
+            id: 0,
+            database_identity: Identity::ZERO,
+            owner_identity: Identity::ZERO,
+            host_type: HostType::Wasm,
+            initial_program: bootstrap,
+            bootstrap_generation: 0,
+        };
+        let (database, replica) =
+            env.control_db
+                .upsert_database_with_environment(database, None, EnvironmentMap::default(), &[])?;
+
+        // Compiling an empty Wasm module populates the real cache before ABI validation rejects it.
+        let program = Program::from_bytes(HostType::Wasm.into(), &wasm[..]);
+        assert!(env
+            .host_controller
+            .check_module_validity_with_environment(database, program, Default::default(),)
+            .await
+            .is_err());
+        let root = data_dir.wasmtime_cache().0;
+        let modules = root.join("programs").join(bootstrap.to_string()).join("modules");
+        let legacy = root.join("modules");
+        fs::rename(&modules, &legacy)?;
+        let mut artifacts = Vec::new();
+        for compiler in fs::read_dir(&legacy)? {
+            let compiler = compiler?;
+            for file in fs::read_dir(compiler.path())? {
+                let file = file?;
+                if file.file_type()?.is_file() && file.path().extension().is_none() {
+                    artifacts.push((compiler.file_name(), file.file_name(), fs::read(file.path())?));
+                }
+            }
+        }
+        assert!(!artifacts.is_empty());
+
+        // A file in place of the log directory makes inspection fail even when run as root.
+        let dir = data_dir.replica(replica.id);
+        fs::create_dir_all(&dir)?;
+        let log = dir.commit_log();
+        fs::write(&log, b"unreadable as a commit log")?;
+        env.clone().collect_startup_programs().await;
+        assert!(env.program_store.get(&orphan).await?.is_some());
+        assert!(legacy.is_dir());
+        assert!(!modules.exists());
+
+        fs::remove_file(&log)?;
+        fs::create_dir(&log)?;
+        env.clone().collect_startup_programs().await;
+        assert!(env.program_store.get(&orphan).await?.is_none());
+        assert_eq!(env.program_store.get(&bootstrap).await?.as_deref(), Some(&wasm[..]));
+        for (compiler, name, bytes) in artifacts {
+            assert!(!legacy.join(&compiler).join(&name).exists());
+            assert_eq!(fs::read(modules.join(compiler).join(name))?, bytes);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_delete_preserves_the_unmatched_replica_program() -> Result<()> {
         let temp = TempDir::new()?;
         let (env, host, replica, _) = live_replica(&temp).await?;
@@ -991,6 +1062,7 @@ mod tests {
         let (mut config, ca, data_dir) = test_config(&temp)?;
         config.db_config.storage = Storage::Disk;
         let restarted = StandaloneEnv::init(config, &ca, data_dir, JobCores::without_pinned_cores()).await?;
+        restarted.clone().collect_startup_programs().await;
         assert!(restarted.control_db.get_replica_by_id(replica)?.is_some());
         assert_eq!(restarted.program_store.get(&program.hash).await?, Some(program.bytes));
         Ok(())

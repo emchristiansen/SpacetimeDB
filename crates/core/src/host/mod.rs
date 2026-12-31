@@ -15,9 +15,10 @@ mod host_controller;
 mod idc;
 pub mod idc_actor;
 mod module_common;
-mod recovery;
 #[allow(clippy::too_many_arguments)]
 pub mod module_host;
+pub mod program_inspection;
+mod recovery;
 pub mod scheduler;
 pub mod wasmtime;
 

@@ -271,6 +271,8 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
     ctx.configure_idc(local_addr.port())?;
     log::info!("Starting SpacetimeDB listening on {local_addr}");
 
+    let sweep = ctx.clone().collect_startup_programs();
+
     if let Some(pg_port) = pg_port {
         let server_addr = listen_addr.split(':').next().unwrap();
         let tcp_pg = TcpListener::bind(format!("{server_addr}:{pg_port}")).await.context(format!(
@@ -281,9 +283,9 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
         let shutdown_notify = notify.clone();
         tokio::select! {
             _ = pg_server::start_pg(notify.clone(), ctx, tcp_pg) => {},
-            _ = axum::serve(tcp, service).with_graceful_shutdown(async move  {
+            result = serve_http(tcp, service, async move {
                 shutdown_notify.notified().await;
-            }) => {},
+            }, sweep) => result?,
             _ = tokio::signal::ctrl_c() => {
                 println!("Shutting down servers...");
                 notify.notify_waiters(); // Notify all tasks
@@ -291,14 +293,59 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
         }
     } else {
         log::info!("PostgreSQL wire protocol server disabled");
-        axum::serve(tcp, service)
-            .with_graceful_shutdown(async {
+        serve_http(
+            tcp,
+            service,
+            async {
                 tokio::signal::ctrl_c().await.expect("failed to install Ctrl+C handler");
                 log::info!("Shutting down server...");
-            })
-            .await?;
+            },
+            sweep,
+        )
+        .await?;
     }
 
+    Ok(())
+}
+
+/// Drive the real HTTP service while checking readiness on its own listener.
+/// A failed probe skips collection and leaves the server running.
+pub async fn serve_http(
+    tcp: TcpListener,
+    service: axum::Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    sweep: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    let addr = tcp.local_addr()?;
+    let mut http = std::pin::pin!(axum::serve(tcp, service).with_graceful_shutdown(shutdown).into_future());
+    tokio::select! {
+        result = &mut http => return result,
+        ready = ping(addr) => match ready {
+            Ok(()) => {
+                tokio::spawn(spacetimedb::host::program_inspection::run_startup_sweep(sweep));
+            }
+            Err(err) => log::warn!("skipping startup program collection after readiness failure: {err:#}"),
+        },
+    }
+    http.await
+}
+
+async fn ping(mut addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    stream
+        .write_all(b"GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).await?;
+    anyhow::ensure!(status.starts_with("HTTP/1.1 200 "), "unexpected ping status: {status}");
     Ok(())
 }
 

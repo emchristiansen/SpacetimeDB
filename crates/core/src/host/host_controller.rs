@@ -894,17 +894,53 @@ impl HostController {
     }
 
     /// Read the committed program without activating a cold module or running recovery.
-    /// The same host lock serializes this read with detached publication tasks.
+    /// A cold inspection must never own the writable replica or delay an opening client.
     pub async fn committed_program(&self, database: &Database, replica_id: u64) -> anyhow::Result<Option<Program>> {
-        let guard = self.acquire_write_lock(replica_id).await?;
-        if let Some(host) = guard.as_ref() {
+        let cell = self.hosts.lock().entry(replica_id).or_default().clone();
+        let current = async || -> anyhow::Result<_> {
+            // If a launch is installing its host, let it finish before reading its program.
+            let guard = self.acquire_read_lock(replica_id).await?;
+            anyhow::ensure!(
+                self.hosts
+                    .lock()
+                    .get(&replica_id)
+                    .is_some_and(|host| Arc::ptr_eq(host, &cell)),
+                "replica registration changed during inspection"
+            );
+            Ok(guard)
+        };
+        if let Some(host) = current().await?.as_ref() {
             return Ok(host.replica_ctx.relational_db().program()?);
         }
-        self.check_replica(replica_id).await?;
-        let (db, _) = self.open_database(database, replica_id, None).await?;
-        let program = db.program();
-        db.shutdown().await;
-        Ok(program?)
+
+        // Only the publication gate is held during replay. Use a read-only log and
+        // private memory tables so a launch can immediately take the real disk lock.
+        // An incomplete log (including an archived prefix) fails closed.
+        let dir = self.data_dir.replica(replica_id).commit_log();
+        let exists = self.replica_exists.clone();
+        let db = db::persistence::Database {
+            id: database.id,
+            database_identity: database.database_identity,
+            owner_identity: database.owner_identity,
+        };
+        let owner = OwnerIdentity::new(db.owner_identity).with_publisher_check((self.owner_must_match_publisher)(&db));
+        let persistence = self.persistence.ephemeral(&db, replica_id).await?;
+        let inspected = super::program_inspection::blocking(move || -> anyhow::Result<_> {
+            if let Some(exists) = exists {
+                anyhow::ensure!(exists(replica_id)?, "replica removed before inspection");
+            }
+            let history = durability::local::LocalHistory::open(dir)?;
+            let (db, _) = RelationalDB::open(db.database_identity, owner, history, persistence, None)?;
+            Ok(db.program()?)
+        })
+        .await?;
+
+        // An open that overtook replay is authoritative, even if the read-only
+        // traversal raced log compression. Never use a detached cell's result.
+        if let Some(host) = current().await?.as_ref() {
+            return Ok(host.replica_ctx.relational_db().program()?);
+        }
+        inspected
     }
 
     /// A preflight must not consume the pending reopen or depend on its success.
