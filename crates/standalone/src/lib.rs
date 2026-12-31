@@ -442,12 +442,15 @@ impl spacetimedb_client_api::ControlStateWriteAccess for StandaloneEnv {
 
         match existing_db {
             Some(db) => {
-                let host = self.leader(db.id).await?;
+                let replica = self
+                    .control_db
+                    .get_leader_replica_by_database(db.id)
+                    .ok_or(GetLeaderHostError::NoSuchReplica)?;
                 self.host_controller
                     .migrate_plan(
                         db,
                         spec.host_type,
-                        host.replica_id,
+                        replica.id,
                         spec.program_bytes.to_vec().into(),
                         style,
                     )
