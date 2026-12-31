@@ -140,17 +140,6 @@ impl StandaloneEnv {
             Ok(replicas.get_replica_by_id(id)?.is_some())
         });
         let program_gc = Arc::new(program_gc::ProgramGc::new(config.db_config.storage));
-        if let Err(error) = program_gc
-            .collect(
-                program_gc::Collection::Startup,
-                &control_db,
-                &host_controller,
-                &program_store,
-            )
-            .await
-        {
-            log::warn!("skipping incomplete startup program collection: {error:#}");
-        }
         let client_actor_index = ClientActorIndex::new();
         let jwt_keys = certs.get_or_create_keys()?;
 
@@ -177,6 +166,22 @@ impl StandaloneEnv {
             auth_provider: Arc::new(auth_env),
             websocket_options: config.websocket,
         }))
+    }
+
+    /// Run after binding the listener. Cold replay must not delay HTTP startup.
+    pub async fn collect_startup_programs(self: Arc<Self>) {
+        if let Err(error) = self
+            .program_gc
+            .collect(
+                program_gc::Collection::Startup,
+                &self.control_db,
+                &self.host_controller,
+                &self.program_store,
+            )
+            .await
+        {
+            log::warn!("skipping incomplete startup program collection: {error:#}");
+        }
     }
 
     pub fn data_dir(&self) -> &Arc<ServerDataDir> {
@@ -991,6 +996,7 @@ mod tests {
         let (mut config, ca, data_dir) = test_config(&temp)?;
         config.db_config.storage = Storage::Disk;
         let restarted = StandaloneEnv::init(config, &ca, data_dir, JobCores::without_pinned_cores()).await?;
+        restarted.clone().collect_startup_programs().await;
         assert!(restarted.control_db.get_replica_by_id(replica)?.is_some());
         assert_eq!(restarted.program_store.get(&program.hash).await?, Some(program.bytes));
         Ok(())

@@ -271,6 +271,8 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
     ctx.configure_idc(local_addr.port())?;
     log::info!("Starting SpacetimeDB listening on {local_addr}");
 
+    tokio::spawn(ctx.clone().collect_startup_programs());
+
     if let Some(pg_port) = pg_port {
         let server_addr = listen_addr.split(':').next().unwrap();
         let tcp_pg = TcpListener::bind(format!("{server_addr}:{pg_port}")).await.context(format!(
